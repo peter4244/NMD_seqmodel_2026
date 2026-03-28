@@ -1,0 +1,276 @@
+---
+title: "ORF-Centric Hybrid Model for NMD Prediction"
+subtitle: "Training Results, Attention Analysis, and DeepSHAP Interpretation"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: hide
+    fig_width: 8
+    fig_height: 5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(jsonlite)
+library(DT)
+library(pROC)
+library(patchwork)
+
+theme_pub <- theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 13),
+    plot.subtitle = element_text(size = 10, color = "grey40"),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  )
+theme_set(theme_pub)
+
+pal <- c(NMD = "#ef8a62", Control = "#67a9cf")
+
+fig_dir <- "figures"
+dir.create(fig_dir, showWarnings = FALSE)
+
+save_fig <- function(p, name, width = 8, height = 5) {
+  ggsave(file.path(fig_dir, paste0(name, ".pdf")), p, width = width, height = height)
+  ggsave(file.path(fig_dir, paste0(name, ".png")), p, width = width, height = height, dpi = 300)
+  print(p)
+}
+
+results_dir <- "results"
+```
+
+# 1. Overview
+
+This report documents the ORF-centric hybrid model for NMD prediction. The model
+decomposes NMD prediction into per-ORF subproblems, learning sequence features around
+start and stop codons through shared-weight CNN encoders with attention-based aggregation.
+
+## Architecture
+
+- **Per-ORF encoder** (shared weights): ATG context CNN + stop context CNN + structural features
+- **10-channel sequence encoding**: 4 nucleotide + junction + ATG markers + 3 frame-relative stop codons + ORF body
+- **Attention aggregator**: learns which ORFs matter (ribosome selection probability)
+- **Prediction heads**: classification (NMD yes/no) + regression (logFC)
+
+## Baselines
+
+| Model | Test AUC |
+|-------|----------|
+| Combined structural elastic net (24 features) | 0.94 |
+| Prior CNN (9 channels, 4096 nt) | 0.73 |
+
+```{r load-config}
+config <- yaml::read_yaml("config.yaml")
+window_size <- config$data$window_size
+cat("Window size:", window_size, "nt\n")
+```
+
+# 2. Training Curves
+
+```{r training-curves, fig.height=6}
+log_path <- file.path(results_dir, paste0("training_log_w", window_size, ".csv"))
+if (file.exists(log_path)) {
+  log_df <- read.csv(log_path)
+
+  p1 <- ggplot(log_df, aes(x = epoch)) +
+    geom_line(aes(y = train_auc, color = "Train")) +
+    geom_line(aes(y = val_auc, color = "Validation")) +
+    scale_color_manual(values = c(Train = "#ef8a62", Validation = "#67a9cf")) +
+    labs(title = "AUC over training", y = "AUC", color = NULL) +
+    geom_hline(yintercept = 0.94, linetype = "dashed", alpha = 0.5) +
+    annotate("text", x = max(log_df$epoch), y = 0.945, label = "Structural baseline",
+             hjust = 1, size = 3, color = "grey40")
+
+  p2 <- ggplot(log_df, aes(x = epoch)) +
+    geom_line(aes(y = train_loss, color = "Train")) +
+    geom_line(aes(y = val_loss, color = "Validation")) +
+    scale_color_manual(values = c(Train = "#ef8a62", Validation = "#67a9cf")) +
+    labs(title = "Loss over training", y = "BCEWithLogits Loss", color = NULL)
+
+  p3 <- ggplot(log_df, aes(x = epoch, y = auc_gap)) +
+    geom_line() +
+    geom_hline(yintercept = 0.05, linetype = "dashed", color = "red", alpha = 0.5) +
+    labs(title = "Train-Val AUC gap (overfitting monitor)", y = "AUC gap")
+
+  save_fig(p1 / p2 / p3, "training_curves", height = 12)
+} else {
+  cat("Training log not found. Run training first.\n")
+}
+```
+
+# 3. Performance Comparison
+
+```{r performance}
+metrics_path <- file.path(results_dir, paste0("metrics_w", window_size, ".json"))
+if (file.exists(metrics_path)) {
+  metrics <- fromJSON(metrics_path)
+
+  comparison <- data.frame(
+    Model = c("Structural elastic net", "Prior CNN", "ORF-centric hybrid"),
+    AUC = c(0.94, 0.73, metrics$auc),
+    AUPRC = c(NA, NA, metrics$auprc),
+    stringsAsFactors = FALSE
+  )
+  datatable(comparison, caption = "Model comparison on holdout set (chr1,3,5,7)",
+            rownames = FALSE, options = list(dom = "t"))
+}
+```
+
+```{r roc-curve, fig.height=5}
+pred_path <- file.path(results_dir, paste0("predictions_w", window_size, ".tsv"))
+if (file.exists(pred_path)) {
+  preds <- read.delim(pred_path)
+
+  roc_obj <- roc(preds$label, preds$prob, quiet = TRUE)
+  p_roc <- ggroc(roc_obj) +
+    labs(title = sprintf("ROC Curve (AUC = %.3f)", auc(roc_obj)),
+         x = "Specificity", y = "Sensitivity") +
+    geom_abline(slope = 1, intercept = 1, linetype = "dashed", alpha = 0.3)
+
+  save_fig(p_roc, "roc_curve")
+}
+```
+
+# 4. Attention Analysis
+
+```{r attention}
+attn_path <- file.path(results_dir, paste0("attention_weights_w", window_size, ".tsv"))
+if (file.exists(attn_path)) {
+  attn_df <- read.delim(attn_path)
+  preds <- read.delim(pred_path)
+
+  attn_summary <- attn_df %>%
+    left_join(preds %>% select(isoform_id, label), by = "isoform_id") %>%
+    mutate(nmd_status = ifelse(label == 1, "NMD", "Control"))
+
+  p_attn <- attn_summary %>%
+    ggplot(aes(x = factor(orf_rank), y = attn_weight, fill = nmd_status)) +
+    geom_boxplot(outlier.size = 0.3, alpha = 0.7) +
+    scale_fill_manual(values = pal) +
+    labs(title = "Attention weights by ORF rank",
+         subtitle = "ORFs ranked by Kozak score (0 = strongest)",
+         x = "ORF rank", y = "Attention weight", fill = NULL)
+
+  save_fig(p_attn, "attention_by_rank")
+}
+```
+
+# 5. DeepSHAP Sequence Interpretation
+
+```{r deepshap-summary}
+shap_summary_path <- file.path(results_dir,
+                                paste0("deepshap_summary_w", window_size, ".tsv"))
+if (file.exists(shap_summary_path)) {
+  shap_summary <- read.delim(shap_summary_path)
+
+  p_channels <- shap_summary %>%
+    ggplot(aes(x = reorder(channel, mean_abs_shap), y = mean_abs_shap,
+               fill = branch)) +
+    geom_col(position = "dodge") +
+    coord_flip() +
+    labs(title = "Channel importance (mean |SHAP|)",
+         x = "Channel", y = "Mean |SHAP value|", fill = "Branch")
+
+  save_fig(p_channels, "channel_importance")
+}
+```
+
+```{r deepshap-logos, fig.height=8}
+# Sequence logos from SHAP values
+for (branch in c("atg", "stop")) {
+  npz_path <- file.path(results_dir,
+                         paste0("deepshap_", branch, "_w", window_size, ".npz"))
+  if (!file.exists(npz_path)) next
+
+  # Load via reticulate
+  if (requireNamespace("reticulate", quietly = TRUE)) {
+    np <- reticulate::import("numpy")
+    data <- np$load(npz_path, allow_pickle = TRUE)
+    shap_vals <- data["shap_values"]  # (n_samples, 10, W)
+    inputs <- data["inputs"]
+    labels <- data["labels"]
+
+    # SHAP x input for nucleotide channels (0-3)
+    nuc_shap <- shap_vals[, 1:4, ]  # channels A, C, G, T
+    nuc_input <- inputs[, 1:4, ]
+    contribution <- nuc_shap * nuc_input
+
+    # Average by NMD status
+    nmd_mask <- labels == 1
+    ctrl_mask <- labels == 0
+
+    for (status in c("NMD", "Control")) {
+      mask <- if (status == "NMD") nmd_mask else ctrl_mask
+      if (sum(mask) == 0) next
+      avg_contrib <- apply(contribution[mask, , , drop = FALSE], c(2, 3), mean)
+
+      df_logo <- data.frame(
+        position = rep(1:ncol(avg_contrib), each = 4),
+        nucleotide = rep(c("A", "C", "G", "T"), ncol(avg_contrib)),
+        value = as.vector(t(avg_contrib))
+      )
+
+      p <- ggplot(df_logo, aes(x = position, y = value, fill = nucleotide)) +
+        geom_col(position = "stack") +
+        scale_fill_manual(values = c(A = "#109648", C = "#255C99",
+                                     G = "#F7B32B", T = "#D62839")) +
+        labs(title = sprintf("SHAP x input: %s window (%s)", toupper(branch), status),
+             x = "Position (nt)", y = "Attribution") +
+        geom_vline(xintercept = ncol(avg_contrib) / 2, linetype = "dashed", alpha = 0.3)
+
+      save_fig(p, paste0("shap_logo_", branch, "_", tolower(status)),
+               height = 4)
+    }
+  }
+}
+```
+
+# 6. Error Analysis
+
+```{r error-analysis}
+if (file.exists(pred_path)) {
+  preds <- read.delim(pred_path)
+
+  # Confusion at threshold = 0.5
+  preds$predicted <- ifelse(preds$prob > 0.5, 1, 0)
+  conf <- table(Predicted = preds$predicted, Actual = preds$label)
+  cat("Confusion matrix (threshold=0.5):\n")
+  print(conf)
+
+  # Error breakdown by chromosome
+  error_by_chr <- preds %>%
+    mutate(correct = predicted == label) %>%
+    group_by(chr) %>%
+    summarise(
+      n = n(),
+      accuracy = mean(correct),
+      n_fp = sum(predicted == 1 & label == 0),
+      n_fn = sum(predicted == 0 & label == 1),
+      .groups = "drop"
+    )
+  datatable(error_by_chr, caption = "Error rates by chromosome",
+            rownames = FALSE)
+}
+```
+
+# 7. ORF Coverage Diagnostics
+
+```{r orf-diagnostics}
+diag_path <- file.path(results_dir, "orf_coverage_analysis.tsv")
+if (file.exists(diag_path)) {
+  diag <- read.delim(diag_path)
+  datatable(diag, caption = "ORF coverage analysis (K=10)",
+            rownames = FALSE, options = list(dom = "t"))
+}
+```
+
+---
+
+*Report generated with [Claude Code](https://claude.com/claude-code)*

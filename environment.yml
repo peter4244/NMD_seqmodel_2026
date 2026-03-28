@@ -1,0 +1,32 @@
+name: nmd_model
+channels:
+  - conda-forge
+  - pytorch
+  - nvidia
+dependencies:
+  # Python
+  - python=3.11
+  - pytorch
+  - pytorch-cuda=12.1
+  - numpy
+  - pandas
+  - h5py
+  - scikit-learn
+  - pyyaml
+  - matplotlib
+  - tqdm
+  - shap
+
+  # R
+  - r-base=4.4
+  - r-readr
+  - r-jsonlite
+  - r-dplyr
+  - r-tidyr
+  - r-ggplot2
+  - r-knitr
+  - r-rmarkdown
+  - r-dt
+  - r-patchwork
+  - r-proc
+  - r-glmnet
