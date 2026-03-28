@@ -16,7 +16,6 @@ Outputs:
 import argparse
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pandas as pd
 from scipy.stats import entropy, mannwhitneyu, spearmanr
@@ -29,56 +28,22 @@ def load_attention_and_predictions(results_dir, tag):
 
 
 def load_orf_features_with_rank(results_dir, max_k=10):
-    """Load ORF features, add rank (top-K by kozak_score, matching data_prep)."""
-    orf = pd.read_csv(results_dir / "orf_features.tsv", sep="\t")
+    """Load selected ORFs with pre-assigned ranks from data_prep.py.
+
+    Uses selected_orfs.tsv which has priority-based ranking (ref CDS first,
+    then SQANTI CDS, then Kozak fill) matching the HDF5 orf_rank indices.
+    """
+    path = results_dir / "selected_orfs.tsv"
+    orf = pd.read_csv(path, sep="\t")
     # Strip quotes from column names if present
     orf.columns = [c.strip('"') for c in orf.columns]
     orf["isoform_id"] = orf["isoform_id"].str.strip('"')
-
-    orf = orf.sort_values(["isoform_id", "kozak_score"], ascending=[True, False])
-    orf["orf_rank"] = orf.groupby("isoform_id").cumcount()
     orf = orf[orf["orf_rank"] < max_k].copy()
     return orf
 
 
-def load_cds_indicators(results_dir, h5_path):
-    """Reconstruct is_ref_cds and is_sqanti_cds from the HDF5 ORF features."""
-    with h5py.File(h5_path, "r") as f:
-        orf_feat_cols_str = f.attrs["orf_feature_cols"]
-    import json
-    orf_feat_cols = json.loads(orf_feat_cols_str)
 
-    # is_ref_cds and is_sqanti_cds are indices 7 and 8 in the feature array
-    ref_idx = orf_feat_cols.index("is_ref_cds")
-    sqanti_idx = orf_feat_cols.index("is_sqanti_cds")
-
-    with h5py.File(h5_path, "r") as f:
-        all_ids = np.array([s.decode() if isinstance(s, bytes) else s
-                            for s in f["isoform_id"][:]])
-        all_splits = np.array([s.decode() if isinstance(s, bytes) else s
-                               for s in f["split"][:]])
-        orf_features = f["orf_features"][:]
-        orf_mask = f["orf_mask"][:]
-
-    test_mask = all_splits == "test"
-    test_ids = all_ids[test_mask]
-    test_orf_feat = orf_features[test_mask]
-    test_orf_mask = orf_mask[test_mask]
-
-    rows = []
-    for i, tid in enumerate(test_ids):
-        for k in range(test_orf_mask.shape[1]):
-            if test_orf_mask[i, k]:
-                rows.append({
-                    "isoform_id": tid,
-                    "orf_rank": k,
-                    "is_ref_cds": int(test_orf_feat[i, k, ref_idx] > 0),
-                    "is_sqanti_cds": int(test_orf_feat[i, k, sqanti_idx] > 0),
-                })
-    return pd.DataFrame(rows)
-
-
-def analysis_1_attention_by_orf_type(attn_merged, results_dir):
+def analysis_1_attention_by_orf_type(attn_merged, results_dir, tag=""):
     """Mean attention weight by ORF type, stratified by NMD/non-NMD."""
     print("\n=== Attention by ORF type ===")
 
@@ -119,7 +84,8 @@ def analysis_1_attention_by_orf_type(attn_merged, results_dir):
                 })
 
     df = pd.DataFrame(rows)
-    path = results_dir / "attention_by_orf_type.tsv"
+    suffix = f"_{tag}" if tag else ""
+    path = results_dir / f"attention_by_orf_type{suffix}.tsv"
     df.to_csv(path, sep="\t", index=False)
     print(f"  -> {path}")
 
@@ -140,7 +106,7 @@ def analysis_1_attention_by_orf_type(attn_merged, results_dir):
     return df
 
 
-def analysis_2_attention_entropy(attn, preds, results_dir):
+def analysis_2_attention_entropy(attn, preds, results_dir, tag=""):
     """Per-transcript attention entropy — concentrated vs diffuse."""
     print("\n=== Attention entropy ===")
 
@@ -166,7 +132,8 @@ def analysis_2_attention_entropy(attn, preds, results_dir):
     })
     ent_df = ent_df.merge(preds[["isoform_id", "label", "prob"]], on="isoform_id")
 
-    path = results_dir / "attention_entropy.tsv"
+    suffix = f"_{tag}" if tag else ""
+    path = results_dir / f"attention_entropy{suffix}.tsv"
     ent_df.to_csv(path, sep="\t", index=False)
     print(f"  -> {path}")
 
@@ -195,7 +162,7 @@ def analysis_2_attention_entropy(attn, preds, results_dir):
     return ent_df
 
 
-def analysis_3_attention_feature_correlation(attn_merged, results_dir):
+def analysis_3_attention_feature_correlation(attn_merged, results_dir, tag=""):
     """Spearman correlation between attention weight and ORF features."""
     print("\n=== Attention vs ORF feature correlations ===")
 
@@ -225,14 +192,15 @@ def analysis_3_attention_feature_correlation(attn_merged, results_dir):
             })
 
     df = pd.DataFrame(rows)
-    path = results_dir / "attention_vs_features.tsv"
+    suffix = f"_{tag}" if tag else ""
+    path = results_dir / f"attention_vs_features{suffix}.tsv"
     df.to_csv(path, sep="\t", index=False)
     print(f"  -> {path}")
     print(df[df["class"] == "NMD"].to_string(index=False))
     return df
 
 
-def analysis_4_noptc_attention(attn_merged, preds, results_dir):
+def analysis_4_noptc_attention(attn_merged, preds, results_dir, tag=""):
     """Attention patterns for NMD isoforms with no downstream EJC (no-PTC cases)."""
     print("\n=== No-PTC NMD isoform attention ===")
 
@@ -297,7 +265,8 @@ def analysis_4_noptc_attention(attn_merged, preds, results_dir):
                 print(f"    {col:<20} {v1:>12.3f} {v2:>12.3f}")
 
     # Save
-    path = results_dir / "attention_noptc_analysis.tsv"
+    suffix = f"_{tag}" if tag else ""
+    path = results_dir / f"attention_noptc_analysis{suffix}.tsv"
     top_orf.to_csv(path, sep="\t", index=False)
     print(f"\n  -> {path}")
     return top_orf
@@ -307,12 +276,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--results-dir", type=Path, default=Path("results"))
     parser.add_argument("--tag", default="atg20_stop500")
-    parser.add_argument("--h5-path", default="results/nmd_orf_data.h5")
     args = parser.parse_args()
 
     results_dir = args.results_dir
     tag = args.tag
-    h5_path = args.h5_path
 
     print(f"Attention analysis for model: {tag}")
     print(f"Results dir: {results_dir}")
@@ -320,22 +287,21 @@ def main():
     # Load data
     attn, preds = load_attention_and_predictions(results_dir, tag)
     orf_features = load_orf_features_with_rank(results_dir)
-    cds_indicators = load_cds_indicators(results_dir, h5_path)
 
     # Merge attention with predictions
     attn = attn.merge(preds[["isoform_id", "label", "prob"]], on="isoform_id")
 
-    # Merge with ORF features
+    # Merge with ORF features (includes CDS indicators and selection_reason)
     orf_features["isoform_id"] = orf_features["isoform_id"].str.strip('"')
+    merge_cols = ["isoform_id", "orf_rank", "orf_length", "frac_position",
+                  "frac_tx_covered", "kozak_score", "n_upstream_atgs",
+                  "n_downstream_ejc", "has_downstream_ejc",
+                  "is_ref_cds", "is_sqanti_cds"]
+    if "selection_reason" in orf_features.columns:
+        merge_cols.append("selection_reason")
     attn_merged = attn.merge(
-        orf_features[["isoform_id", "orf_rank", "orf_length", "frac_position",
-                       "frac_tx_covered", "kozak_score", "n_upstream_atgs",
-                       "n_downstream_ejc", "has_downstream_ejc"]],
+        orf_features[merge_cols],
         on=["isoform_id", "orf_rank"], how="left")
-
-    # Merge CDS indicators
-    attn_merged = attn_merged.merge(cds_indicators, on=["isoform_id", "orf_rank"],
-                                     how="left")
     attn_merged["is_ref_cds"] = attn_merged["is_ref_cds"].fillna(0).astype(int)
     attn_merged["is_sqanti_cds"] = attn_merged["is_sqanti_cds"].fillna(0).astype(int)
 
@@ -343,10 +309,10 @@ def main():
           f"{attn_merged['isoform_id'].nunique():,} transcripts")
 
     # Run analyses
-    analysis_1_attention_by_orf_type(attn_merged, results_dir)
-    analysis_2_attention_entropy(attn, preds, results_dir)
-    analysis_3_attention_feature_correlation(attn_merged, results_dir)
-    analysis_4_noptc_attention(attn_merged, preds, results_dir)
+    analysis_1_attention_by_orf_type(attn_merged, results_dir, tag)
+    analysis_2_attention_entropy(attn, preds, results_dir, tag)
+    analysis_3_attention_feature_correlation(attn_merged, results_dir, tag)
+    analysis_4_noptc_attention(attn_merged, preds, results_dir, tag)
 
     print("\n=== Attention analysis complete ===")
 

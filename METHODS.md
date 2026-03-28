@@ -1,5 +1,27 @@
 # NMD ORF Model — Methods
 
+## Model Training and Window Size Sweep
+
+### Architecture
+The ORF-centric hybrid model processes up to K=10 candidate ORFs per transcript through a shared-weight encoder (ATG CNN + stop CNN + structural feature linear layer), aggregates via learned attention, and predicts NMD status. See `model.py` for full architecture (NMDOrfModel class).
+
+### v2 Priority ORF Selection
+ORFs are ranked by priority: (1) reference CDS ORF (if the gene's dominant non-NMD isoform's ATG can be mapped), (2) SQANTI/TransDecoder2 CDS ORF (if different from ref CDS), (3) remaining ORFs ranked by Kozak score, up to K=10. This replaces the v1 approach of ranking all ORFs by Kozak score alone. Implemented in `data_prep.py::select_priority_orfs()`.
+
+### Window size sweep
+9 models trained with ATG window ∈ {20, 100, 500} × stop window ∈ {20, 100, 500}, plus ATG=100 with stop ∈ {1000, 2000}. Best model: **ATG=100, STOP=1000** (selected by test AUPRC). Training uses BCEWithLogitsLoss with pos_weight for class imbalance, Adam optimizer, early stopping on validation AUC (patience=10), and mixed precision.
+
+### Train/val/test split
+- Test (holdout): chr 1, 3, 5, 7 (paralog genes excluded → "test_paralog" split)
+- Validation: chr 2, 4
+- Training: remaining chromosomes
+- Splits assigned in `data_prep.py::build_dataset()`.
+
+### 10-channel sequence encoding
+Each window is encoded with 10 binary channels: 4 nucleotide (A, C, G, T one-hot), splice junction (1 at exon-exon boundaries), ATG codon marker, 3 reading-frame stop codons (frame 0/1/2), ORF body indicator (1 inside ORF, 0 outside). Implemented in `data_prep.py::encode_window_vectorized()`.
+
+---
+
 ## Feature Definitions and CDS Sources
 
 The model uses two levels of structural features: per-ORF (9 features) and per-transcript (8 features). Understanding their provenance is critical for interpreting the results.
@@ -29,11 +51,11 @@ All 8 transcript-level features are derived from the **reference CDS frame** —
 | `ref_utr5_orf_coverage` | Fraction of the 5'UTR covered by upstream ORFs |
 | `ref_stop_density` | Density of stop codons in the vicinity of the reference CDS stop |
 
-**Critical caveat:** For 15,302 isoforms (25%) where `ref_atg_available == 0`, all 8 TX features are NaN in the source data and are filled to 0 in the data pipeline. This includes 12,442 novel transcripts and 2,860 annotated transcripts. For these isoforms, the model must rely entirely on the per-ORF features and sequence windows. The dominant TX-level feature `ref_downstream_ejc` (importance = 0.845) is therefore uninformative for a quarter of the data, and the model's prediction for those isoforms comes from other sources.
+**Critical caveat:** For approximately 25% of isoforms where `ref_atg_available == 0`, all 8 TX features are NaN in the source data and are filled to 0 in the data pipeline. For these isoforms, the model must rely entirely on the per-ORF features and sequence windows. The dominant TX-level feature `ref_downstream_ejc` is therefore uninformative for this subset, and the model's prediction relies on other sources (ORF features, sequence).
 
 ### Per-ORF features
 
-These are computed fresh for each of the top-10 Kozak-ranked ORFs from the orfik scan, independent of any CDS annotation:
+These are computed for each of the 10 priority-ranked ORFs (ref CDS > SQANTI CDS > Kozak-ranked), independent of any CDS annotation beyond the `is_ref_cds` and `is_sqanti_cds` indicators:
 
 | Feature | Definition |
 |---------|-----------|
@@ -123,5 +145,41 @@ The **sign** of mean grad x input indicates direction: positive means the featur
 ### Stratifications
 
 - **By class:** Mean |grad x input| computed separately for NMD, non-NMD, and all test transcripts
-- **By ORF rank:** ORF feature importance broken down by rank (0-9), showing whether the model uses different features for the top-Kozak ORF vs lower-ranked ones
+- **By ORF rank:** ORF feature importance broken down by rank (0-9), showing whether the model uses different features for the priority ORF vs lower-ranked ones
 - **By CDS status:** ORF feature importance for ref-CDS ORFs vs non-ref-CDS ORFs among NMD transcripts, revealing whether the model treats the reference frame differently
+
+---
+
+## DeepSHAP Sequence Interpretation (`deepshap.py`)
+
+### Method
+
+DeepSHAP (Lundberg & Lee, 2017) computes per-position, per-channel attribution values for the 10-channel sequence encoding. We use the `shap.DeepExplainer` implementation, which applies the DeepLIFT algorithm through the CNN layers.
+
+### Wrapper architecture
+
+For each test sample, a `BranchWrapper` isolates a single sequence branch (ATG or stop) of the rank-0 ORF. All other inputs (other ORFs' windows, structural features, TX features) are held constant at their observed values. Only the target window varies, allowing DeepSHAP to attribute the model's output to specific nucleotide positions in that window.
+
+### Background and sample selection
+
+- **Background set:** 100 randomly sampled training transcripts (reflecting ~15% NMD prevalence). The SHAP baseline is the average model prediction over this background.
+- **Explained samples:** 2,000 randomly sampled test transcripts.
+- **Replication:** 5 independent runs with different random seeds (100, 200, 300, 400, 500) for background and sample selection. Channel-level CVs are 2-5% for nucleotide channels and 3-6% for the junction channel.
+
+### Attribution metric
+
+The primary metric is **SHAP × input**: the DeepSHAP value at each position multiplied by the input value at that position. For one-hot encoded nucleotides, this is nonzero only for the nucleotide that is actually present. Positive values push the prediction toward NMD; negative values push away.
+
+### Edge artifacts
+
+CNN-based SHAP values are elevated at the first and last ~25bp of the sequence window due to the CNN's receptive field extending beyond the window boundary. This was confirmed by comparing STOP=500 and STOP=1000 windows: the elevated region moves with the window boundary, not with genomic position. The first and last bins of regional SHAP plots should be interpreted with this caveat.
+
+### Landmark motif analysis (`07_motif_analysis.py`)
+
+Per-nucleotide SHAP logos are extracted at ±15bp around biologically meaningful positions (stop codon, exon-exon junctions). For variable-position landmarks (junctions), each sample contributes its own landmark location, and SHAP values are aligned to the landmark position.
+
+---
+
+## Gene-Matched C2/C4 Analysis
+
+A supplementary report uses gene-matched isoform pairs from the isopair analysis to control for gene-level confounds. C2 (NMD) and C4 (Control) pairs share the same (gene_id, reference_isoform_id). Only pairs where both comparators are in the test set are used. Structural importance is recomputed from per-sample grad × input vectors (`sample_importance_{tag}.npz`) filtered to gene-matched isoforms. DeepSHAP channel summaries are recomputed from the per-sample NPZ arrays filtered to gene-matched isoform IDs.

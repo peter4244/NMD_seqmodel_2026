@@ -1,0 +1,1272 @@
+---
+title: "ORF-Centric Hybrid Model for NMD Prediction"
+subtitle: "v2 Priority ORF Selection — Training, Interpretation, and Biological Hypotheses"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: hide
+    fig_width: 8
+    fig_height: 5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(jsonlite)
+library(DT)
+library(pROC)
+library(patchwork)
+library(scales)
+library(cluster)
+library(ggseqlogo)
+
+# ---------------------------------------------------------------------------
+# Publication theme and color palette
+# ---------------------------------------------------------------------------
+theme_pub <- theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 13),
+    plot.subtitle = element_text(size = 10, color = "grey40"),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  )
+theme_set(theme_pub)
+
+pal <- c(NMD = "#ef8a62", Control = "#67a9cf")
+nuc_colors <- c(A = "#109648", C = "#255C99", G = "#F7B32B", T = "#D62839")
+pal_type <- c(`TX structural` = "#1b9e77", `ORF structural` = "#d95f02",
+              Sequence = "#7570b3")
+ejc_pal <- c("EJC 1" = "#e41a1c", "EJC 2" = "#377eb8", "EJC 3" = "#4daf4a",
+             "EJC 4" = "#984ea3", "EJC 5+" = "#ff7f00")
+
+# ---------------------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------------------
+render_dt <- function(df, caption = NULL, pageLength = 15, ...) {
+  datatable(df, caption = caption, rownames = FALSE,
+            options = list(pageLength = pageLength, scrollX = TRUE), ...)
+}
+
+fig_dir <- "figures"
+dir.create(fig_dir, showWarnings = FALSE)
+
+save_fig <- function(p, name, width = 8, height = 5) {
+  ggsave(file.path(fig_dir, paste0(name, ".pdf")), p,
+         width = width, height = height)
+  ggsave(file.path(fig_dir, paste0(name, ".png")), p,
+         width = width, height = height, dpi = 300)
+  print(p)
+}
+
+results_dir <- "results"
+```
+
+# 0. Data Loading and Model Overview {#sec0-data}
+
+```{r best-model-params}
+# ---------------------------------------------------------------------------
+# Best model: ATG=100, STOP=1000 (selected by AUPRC across window sweep)
+# Methods: METHODS.md § "Model Training and Window Size Sweep"
+# ---------------------------------------------------------------------------
+best_atg  <- 100
+best_stop <- 1000
+best_tag  <- paste0("atg", best_atg, "_stop", best_stop)
+cat("Best model:", best_tag, "\n")
+```
+
+```{r load-all-metrics}
+# ── Data provenance ──
+# Source: metrics_atg{A}_stop{S}.json — produced by evaluate.py
+# Population: 11 models (3×3 original sweep + 2 larger stop windows)
+
+atg_sizes  <- c(20, 100, 500)
+stop_sizes <- c(20, 100, 500, 1000, 2000)
+
+metrics_list <- list()
+for (a in atg_sizes) {
+  for (s in stop_sizes) {
+    tag <- paste0("atg", a, "_stop", s)
+    path <- file.path(results_dir, paste0("metrics_", tag, ".json"))
+    if (file.exists(path)) {
+      m <- fromJSON(path)
+      metrics_list[[tag]] <- data.frame(
+        tag = tag, atg_window = a, stop_window = s,
+        auc = m$auc, auprc = m$auprc,
+        n_test = m$n_test, n_nmd = m$n_nmd,
+        best_epoch = m$best_epoch,
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+}
+all_metrics <- bind_rows(metrics_list) %>% arrange(desc(auprc))
+```
+
+```{r load-best-model}
+# ── Data provenance ──
+# All files below are for the best model (ATG=100, STOP=1000).
+# Population: Test set = chr 1, 3, 5, 7 (paralog-free holdout).
+# Training/validation used remaining chromosomes.
+
+# Predictions (one row per test transcript)
+preds <- read.delim(file.path(results_dir, paste0("predictions_", best_tag, ".tsv")))
+
+# Attention weights (one row per ORF per transcript)
+attn_weights <- read.delim(file.path(results_dir,
+                                      paste0("attention_weights_", best_tag, ".tsv")))
+
+# Attention entropy (one row per transcript)
+attn_entropy <- read.delim(file.path(results_dir,
+                                      paste0("attention_entropy_", best_tag, ".tsv")))
+
+# Attention by ORF type (summary statistics)
+attn_by_type <- read.delim(file.path(results_dir,
+                                      paste0("attention_by_orf_type_", best_tag, ".tsv")))
+
+# Attention vs ORF feature correlations
+attn_vs_feat <- read.delim(file.path(results_dir,
+                                      paste0("attention_vs_features_", best_tag, ".tsv")))
+
+# Structural feature importance (gradient × input)
+imp_tx  <- read.delim(file.path(results_dir,
+                                 paste0("structural_importance_tx_", best_tag, ".tsv")))
+imp_orf <- read.delim(file.path(results_dir,
+                                 paste0("structural_importance_orf_", best_tag, ".tsv")))
+imp_rank <- read.delim(file.path(results_dir,
+                                  paste0("structural_importance_by_rank_", best_tag, ".tsv")))
+
+# No-PTC NMD analysis (all NMD test transcripts with ORF-level detail)
+noptc_all <- read.delim(file.path(results_dir,
+                                   paste0("attention_noptc_analysis_", best_tag, ".tsv")))
+noptc <- noptc_all %>% filter(any_orf_has_ejc == 0)
+
+# Selected ORFs (full dataset — filtered to test set below)
+all_orfs <- read.delim(file.path(results_dir, "selected_orfs.tsv"))
+
+# Reference CDS features (for 3'UTR correction analysis)
+ref_features <- read.delim(file.path(results_dir, "ref_cds_features.tsv"))
+
+# DeepSHAP channel summary (mean across 5 replicates)
+shap_run_files <- sort(Sys.glob(file.path(results_dir,
+                                           paste0("deepshap_summary_", best_tag, "_run*.tsv"))))
+has_shap <- length(shap_run_files) > 0
+if (has_shap) {
+  shap_runs <- lapply(shap_run_files, read.delim)
+  shap_summary <- bind_rows(shap_runs) %>%
+    group_by(branch, channel) %>%
+    summarise(across(where(is.numeric), mean), .groups = "drop")
+  cat(sprintf("DeepSHAP channel summary: mean of %d replicates\n", length(shap_run_files)))
+}
+
+# DeepSHAP positional TSVs (from run 1, exported by 06_export_deepshap_tsv.py)
+shap_run_tag <- paste0(best_tag, "_run1")
+shap_atg_pos_path <- file.path(results_dir, paste0("deepshap_atg_positional_", shap_run_tag, ".tsv"))
+has_shap_tsv <- file.exists(shap_atg_pos_path)
+if (has_shap_tsv) {
+  shap_atg_pos   <- read.delim(shap_atg_pos_path)
+  shap_stop_reg  <- read.delim(file.path(results_dir,
+                                          paste0("deepshap_stop_regional_", shap_run_tag, ".tsv")))
+  shap_stop_near <- read.delim(file.path(results_dir,
+                                          paste0("deepshap_stop_near_", shap_run_tag, ".tsv")))
+  shap_junction  <- read.delim(file.path(results_dir,
+                                          paste0("deepshap_junction_", shap_run_tag, ".tsv")))
+  shap_stop_ctx  <- read.delim(file.path(results_dir,
+                                          paste0("deepshap_stop_codon_context_", shap_run_tag, ".tsv")))
+}
+
+# Motif landmark logos (from 07_motif_analysis.py)
+motif_stop_path <- file.path(results_dir, paste0("motif_logos_stop_", shap_run_tag, ".tsv"))
+motif_atg_path  <- file.path(results_dir, paste0("motif_logo_atg_", shap_run_tag, ".tsv"))
+has_motif_logos <- file.exists(motif_stop_path) && file.exists(motif_atg_path)
+if (has_motif_logos) {
+  motif_stop <- read.delim(motif_stop_path)
+  motif_atg  <- read.delim(motif_atg_path)
+}
+
+# Additional analysis TSVs
+gc_path <- file.path(results_dir, paste0("gc_content_across_stop_window_", best_tag, ".tsv"))
+has_gc <- file.exists(gc_path)
+if (has_gc) gc_data <- read.delim(gc_path)
+
+sc_path <- file.path(results_dir, paste0("stop_codon_preference_", shap_run_tag, ".tsv"))
+has_sc <- file.exists(sc_path)
+if (has_sc) sc_data <- read.delim(sc_path)
+
+pa_path <- file.path(results_dir, paste0("polya_signal_", shap_run_tag, ".tsv"))
+has_pa <- file.exists(pa_path)
+if (has_pa) pa_data <- read.delim(pa_path)
+
+junc_ord_path <- file.path(results_dir, paste0("junction_ordinal_summary_", shap_run_tag, ".tsv"))
+junc_raw_path <- file.path(results_dir, paste0("junction_by_ordinal_", shap_run_tag, ".tsv"))
+has_junc_ord <- file.exists(junc_ord_path) && file.exists(junc_raw_path)
+if (has_junc_ord) {
+  junc_ord_summary <- read.delim(junc_ord_path)
+  junc_raw <- read.delim(junc_raw_path)
+}
+
+# DeepSHAP stability
+shap_stab_path <- file.path(results_dir, paste0("deepshap_stability_", best_tag, ".tsv"))
+has_stability <- file.exists(shap_stab_path)
+if (has_stability) shap_stability <- read.delim(shap_stab_path)
+```
+
+```{r define-test-population}
+# ── Test set population (consistent across all sections) ──
+test_orfs <- all_orfs %>%
+  semi_join(preds, by = "isoform_id") %>%
+  left_join(preds %>% select(isoform_id, label, prob), by = "isoform_id") %>%
+  mutate(nmd_status = ifelse(label == 1, "NMD", "Control"))
+
+test_rank0 <- test_orfs %>% filter(orf_rank == 0)
+
+n_test  <- nrow(preds)
+n_nmd   <- sum(preds$label == 1)
+n_ctrl  <- sum(preds$label == 0)
+nmd_pct <- round(100 * n_nmd / n_test, 1)
+
+cat(sprintf("Test population: %s transcripts (%s NMD [%s%%], %s Control)\n",
+            format(n_test, big.mark = ","),
+            format(n_nmd, big.mark = ","), nmd_pct,
+            format(n_ctrl, big.mark = ",")))
+cat(sprintf("ORF-level rows (test): %s (up to 10 per transcript)\n",
+            format(nrow(test_orfs), big.mark = ",")))
+cat(sprintf("Holdout chromosomes: 1, 3, 5, 7 (never used for training or feature selection)\n"))
+cat(sprintf("DeepSHAP subset: 2,000 samples (~313 NMD, ~1,687 Control) per replicate\n"))
+```
+
+## Architecture and Interpretation Framework
+
+```{r fig0-architecture, fig.width=12, fig.height=12}
+# ── Source: make_architecture_figure.R (static diagram) ──
+source("make_architecture_figure.R")
+```
+
+The figure above shows the model architecture and where each interpretability metric is measured:
+
+- **DeepSHAP** (purple): Applied to the raw sequence inputs (ATG and stop windows) of the rank-0 ORF. Measures per-nucleotide, per-position contributions to the NMD prediction. Computed on a random subset of 2,000 test samples with 100 training samples as background. Reported values are means across 5 independent replicates (different random seeds for background/sample selection).
+
+- **Attention weights** (orange): Extracted from the attention aggregator. Softmax-normalized scores (summing to 1 across ORFs) that determine the weighted average of ORF embeddings. They measure **which ORF the model selects** as most relevant — they do NOT indicate the direction of the NMD prediction.
+
+- **Grad x input** (brown): Applied to the 9 ORF structural features and 8 TX structural features. Deterministic given the model and data (no replicate variability). For **ORF features**, importance is implicitly weighted by attention. For **TX features**, importance bypasses attention entirely.
+
+---
+
+# 1. Model Performance Comparison {#sec1-performance}
+
+**Question:** Which combination of ATG and stop codon window sizes yields the best NMD prediction?
+
+**Population:** `r format(n_test, big.mark = ",")` test transcripts (`r format(n_nmd, big.mark = ",")` NMD, `r nmd_pct`% prevalence). Test set is identical across all models.
+
+```{r fig1a-auprc-heatmap, fig.width=7, fig.height=5}
+# ── Data provenance ──
+# Source: metrics_atg{A}_stop{S}.json — produced by evaluate.py
+# Population: 11 models tested on the same holdout set
+
+# Show the 3x3 original sweep as a heatmap
+sweep_metrics <- all_metrics %>% filter(stop_window <= 500)
+
+p_auprc <- sweep_metrics %>%
+  ggplot(aes(x = factor(stop_window), y = factor(atg_window), fill = auprc)) +
+  geom_tile(color = "white", linewidth = 1) +
+  geom_text(aes(label = sprintf("%.4f", auprc)), size = 4, fontface = "bold") +
+  scale_fill_gradient2(low = "#67a9cf", mid = "#f7f7f7", high = "#ef8a62",
+                       midpoint = median(sweep_metrics$auprc), name = "Test AUPRC") +
+  labs(title = "Test AUPRC by Window Size (3x3 sweep)",
+       subtitle = "AUPRC: area under precision-recall curve. Higher = better. Sensitive to class imbalance.",
+       x = "Stop codon window (bp)", y = "ATG window (bp)") +
+  coord_equal()
+
+save_fig(p_auprc, "fig1a_auprc_heatmap", width = 7, height = 5)
+```
+
+**Variable definitions:**
+
+- **ATG window:** Sequence context (bp) extracted around each ORF's start codon, encoded with 10 channels (4 nucleotide + splice junction + ATG marker + 3 reading-frame stop codons + ORF body).
+- **Stop window:** Same encoding around each ORF's stop codon.
+- **AUPRC:** Area under the precision-recall curve. More informative than AUC for imbalanced classes (NMD prevalence = `r nmd_pct`%).
+
+```{r fig1b-extended-sweep, fig.width=8, fig.height=5}
+# Extended sweep: ATG=100 with STOP = 20, 100, 500, 1000, 2000
+ext_metrics <- all_metrics %>%
+  filter(atg_window == 100) %>%
+  arrange(stop_window)
+
+ext_long <- ext_metrics %>%
+  select(stop_window, auc, auprc) %>%
+  pivot_longer(cols = c(auc, auprc), names_to = "metric", values_to = "value") %>%
+  mutate(metric = toupper(metric))
+
+p_ext <- ext_long %>%
+  ggplot(aes(x = factor(stop_window), y = value, fill = metric)) +
+  geom_col(position = "dodge", width = 0.6) +
+  geom_text(aes(label = sprintf("%.4f", value)),
+            position = position_dodge(width = 0.6), vjust = -0.3, size = 3) +
+  scale_fill_manual(values = c(AUC = "#67a9cf", AUPRC = "#ef8a62")) +
+  scale_y_continuous(limits = c(0, 1.02)) +
+  labs(title = "Performance vs Stop Window Size (ATG=100 fixed)",
+       subtitle = "STOP=1000 is optimal for both metrics. STOP=2000 overfits.",
+       x = "Stop codon window (bp)", y = "Performance", fill = NULL) +
+  theme(legend.position = "top")
+
+save_fig(p_ext, "fig1b_extended_sweep", width = 8, height = 5)
+```
+
+<details><summary>Table 1: All model metrics</summary>
+```{r table1}
+render_dt(all_metrics %>%
+            mutate(auc = round(auc, 4), auprc = round(auprc, 4)) %>%
+            select(tag, atg_window, stop_window, auc, auprc, best_epoch, n_test, n_nmd),
+          caption = "Table 1: All models ranked by AUPRC")
+```
+</details>
+
+```{r fig1c-training-curves, fig.height=10}
+# ── Data provenance ──
+# Source: training_log_{best_tag}.csv — epoch-level train/val metrics from 03_train.py
+
+log_path <- file.path(results_dir, paste0("training_log_", best_tag, ".csv"))
+if (file.exists(log_path)) {
+  log_df <- read.csv(log_path)
+
+  p1 <- ggplot(log_df, aes(x = epoch)) +
+    geom_line(aes(y = train_auc, color = "Train"), linewidth = 0.8) +
+    geom_line(aes(y = val_auc, color = "Validation"), linewidth = 0.8) +
+    scale_color_manual(values = c(Train = "#ef8a62", Validation = "#67a9cf")) +
+    labs(title = paste("AUC over training —", best_tag), y = "AUC", color = NULL) +
+    geom_hline(yintercept = 0.94, linetype = "dashed", alpha = 0.5) +
+    annotate("text", x = max(log_df$epoch), y = 0.945,
+             label = "Structural baseline (0.94)", hjust = 1, size = 3, color = "grey40")
+
+  p2 <- ggplot(log_df, aes(x = epoch)) +
+    geom_line(aes(y = train_loss, color = "Train"), linewidth = 0.8) +
+    geom_line(aes(y = val_loss, color = "Validation"), linewidth = 0.8) +
+    scale_color_manual(values = c(Train = "#ef8a62", Validation = "#67a9cf")) +
+    labs(title = "Loss over training", y = "BCEWithLogits Loss", color = NULL)
+
+  p3 <- ggplot(log_df, aes(x = epoch, y = auc_gap)) +
+    geom_line(linewidth = 0.8) +
+    geom_hline(yintercept = 0.05, linetype = "dashed", color = "red", alpha = 0.5) +
+    labs(title = "Train-Val AUC gap (overfitting monitor)", y = "AUC gap")
+
+  save_fig(p1 / p2 / p3, "fig1c_training_curves", height = 10)
+}
+```
+
+```{r fig1d-roc}
+roc_obj <- roc(preds$label, preds$prob, quiet = TRUE)
+best_auc <- round(auc(roc_obj), 4)
+best_auprc <- round(all_metrics$auprc[all_metrics$tag == best_tag], 4)
+
+p_roc <- ggroc(roc_obj, linewidth = 0.8) +
+  labs(title = sprintf("ROC Curve — %s (AUC = %s, AUPRC = %s)", best_tag, best_auc, best_auprc),
+       subtitle = sprintf("Test set: %s transcripts (%s NMD, %s Control)",
+                          format(n_test, big.mark = ","),
+                          format(n_nmd, big.mark = ","),
+                          format(n_ctrl, big.mark = ",")),
+       x = "Specificity", y = "Sensitivity") +
+  geom_abline(slope = 1, intercept = 1, linetype = "dashed", alpha = 0.3)
+
+save_fig(p_roc, "fig1d_roc_curve")
+```
+
+**Key observations (data):**
+
+- **STOP=1000 is optimal** (AUC = `r best_auc`, AUPRC = `r best_auprc`). STOP=2000 overfits (AUC drops to 0.937).
+- **Stop window matters more than ATG window.** AUPRC increases monotonically with stop window size through 1000bp, while ATG=100 and ATG=500 perform identically.
+- The AUPRC gain **accelerated** from STOP=100→500 (+0.026) vs STOP=20→100 (+0.012), suggesting the model benefits substantially from seeing more 3'UTR sequence.
+
+---
+
+# 2. Feature Importance — What Drives Predictions? {#sec2-features}
+
+**Question:** What features does the model rely on most to distinguish NMD from non-NMD?
+
+**Population:** `r format(n_test, big.mark = ",")` test transcripts. Gradient × input importance is computed in z-score normalized space (features are comparable across scales). DeepSHAP importance is the mean |SHAP| across all positions in the sequence window, averaged over 5 replicates.
+
+```{r prepare-unified-importance}
+# ── Data provenance ──
+# Gradient × input: structural_importance_tx_{tag}.tsv, structural_importance_orf_{tag}.tsv
+#   — produced by 05_interpret_structural.py. Deterministic (no replicate variability).
+# DeepSHAP: deepshap_summary_{tag}_run*.tsv — produced by deepshap.py.
+#   Averaged across 5 replicates (different background/sample random seeds).
+# Methods: METHODS.md § "Structural Feature Importance" and "DeepSHAP Sequence Interpretation"
+
+# TX features (NMD class)
+tx_imp <- imp_tx %>%
+  filter(class == "NMD") %>%
+  select(feature, mean_abs_gxi, mean_gxi) %>%
+  mutate(feature_type = "TX structural", level = "transcript")
+
+# ORF features — rank 0 only
+orf_imp_rank0 <- imp_rank %>%
+  filter(stratification == "rank_0") %>%
+  select(feature, mean_abs_gxi, mean_gxi) %>%
+  mutate(feature_type = "ORF structural", level = "orf_rank0")
+
+# Sequence channels (DeepSHAP, averaged over 5 replicates)
+seq_channel_labels <- c(
+  "atg:A" = "ATG: Adenine", "atg:C" = "ATG: Cytosine",
+  "atg:G" = "ATG: Guanine", "atg:T" = "ATG: Thymine",
+  "atg:junction" = "ATG: splice junction", "atg:ATG" = "ATG: ATG marker",
+  "atg:stop_f0" = "ATG: stop (frame 0)", "atg:stop_f1" = "ATG: stop (frame 1)",
+  "atg:stop_f2" = "ATG: stop (frame 2)", "atg:orf_body" = "ATG: ORF body",
+  "stop:A" = "Stop: Adenine", "stop:C" = "Stop: Cytosine",
+  "stop:G" = "Stop: Guanine", "stop:T" = "Stop: Thymine",
+  "stop:junction" = "Stop: splice junction", "stop:ATG" = "Stop: ATG marker",
+  "stop:stop_f0" = "Stop: stop (frame 0)", "stop:stop_f1" = "Stop: stop (frame 1)",
+  "stop:stop_f2" = "Stop: stop (frame 2)", "stop:orf_body" = "Stop: ORF body"
+)
+
+if (has_shap) {
+  seq_imp <- shap_summary %>%
+    mutate(raw_label = paste0(branch, ":", channel),
+           feature = ifelse(raw_label %in% names(seq_channel_labels),
+                            seq_channel_labels[raw_label], raw_label),
+           mean_abs_gxi = mean_abs_shap_nmd,
+           mean_gxi = NA_real_,
+           feature_type = "Sequence",
+           level = "sequence") %>%
+    select(feature, mean_abs_gxi, mean_gxi, feature_type, level)
+} else {
+  seq_imp <- data.frame()
+}
+
+unified_imp <- bind_rows(tx_imp, orf_imp_rank0, seq_imp) %>%
+  arrange(desc(mean_abs_gxi))
+```
+
+```{r fig2a-waterfall, fig.height=10}
+p_waterfall <- unified_imp %>%
+  mutate(feature = factor(feature, levels = rev(feature))) %>%
+  ggplot(aes(x = mean_abs_gxi, y = feature, fill = feature_type)) +
+  geom_col(width = 0.7) +
+  scale_fill_manual(values = pal_type) +
+  labs(title = "Feature Importance — All Feature Types (NMD class)",
+       subtitle = sprintf("Green = TX structural (grad x input). Orange = ORF structural at rank 0 (grad x input).\nPurple = sequence channels (DeepSHAP, mean of 5 replicates). n = %s NMD transcripts.",
+                          format(n_nmd, big.mark = ",")),
+       x = "Importance (mean |grad x input| or mean |SHAP|)", y = NULL, fill = "Feature type") +
+  theme(legend.position = "top")
+
+save_fig(p_waterfall, "fig2a_waterfall", width = 10, height = 10)
+```
+
+**Variable definitions (structural features):**
+
+TX-level features (computed from the **reference CDS reading frame** — defined as the reading frame of the gene's dominant non-NMD isoform by DMSO expression, not the GENCODE annotation per se — projected onto the target isoform. Available for 73% of isoforms; set to 0 when unavailable):
+
+- **`ref_downstream_ejc`:** Number of exon-exon junctions downstream of the reference CDS stop codon on the target isoform. >0 indicates a premature termination codon (PTC) by the EJC model.
+- **`ref_log_utr3_length`:** Log of the 3'UTR length from the reference CDS stop.
+- **`ref_utr5_orf_coverage`:** Fraction of 5'UTR covered by upstream ORFs.
+- **`ref_atg_density`:** Density of ATG codons in the 5'UTR.
+- **`ref_atg_strong_kozak`:** Whether the reference CDS ATG has a strong Kozak consensus.
+- **`ref_uorf_count_overlapping` / `ref_uorf_count_outframe`:** Upstream ORF counts (overlapping CDS / out-of-frame).
+- **`ref_stop_density`:** Density of stop codons near the reference CDS stop.
+
+ORF-level features (computed per candidate ORF):
+
+- **`is_ref_cds`:** Whether this ORF's ATG matches the reference CDS (dominant non-NMD isoform's reading frame). Available for 73% of isoforms.
+- **`is_sqanti_cds`:** Whether this ORF's ATG matches the SQANTI/TransDecoder2 CDS call (longest ORF with homology support). Available for all coding isoforms. Note: SQANTI CDS contributes only this binary indicator — there are no TX-level features computed from the SQANTI frame.
+- **`has_downstream_ejc` / `n_downstream_ejc`:** Exon junctions downstream of this ORF's stop.
+- **`frac_position`:** Fractional position of ORF start within transcript (0 = 5' end).
+- **`orf_length`:** ORF length in nucleotides.
+- **`kozak_score`:** Kozak consensus strength (0 = weak, 2 = strong).
+- **`n_upstream_atgs`:** ATG codons upstream of this ORF.
+- **`frac_tx_covered`:** Fraction of transcript covered by this ORF.
+
+Sequence channels (10-channel binary encoding, DeepSHAP attribution):
+
+- **Adenine/Cytosine/Guanine/Thymine:** One-hot nucleotide at each position.
+- **splice junction:** 1 at exon-exon boundary positions.
+- **ATG marker / stop (frame 0/1/2) / ORF body:** Annotation channels marking codons and coding regions.
+
+**Importance metric:** For structural features, mean |grad x input| in z-score normalized space. For sequence channels, mean |SHAP| across all positions, averaged over 5 DeepSHAP replicates.
+
+<details><summary>Table 2: Full feature importance</summary>
+```{r table2}
+render_dt(unified_imp %>% mutate(across(where(is.numeric), ~round(., 6))),
+          caption = "Table 2: All features ranked by importance (NMD class)")
+```
+</details>
+
+```{r fig2b-rank-heatmap, fig.width=10, fig.height=6}
+# ── Data provenance ──
+# Source: structural_importance_by_rank_{tag}.tsv — produced by 05_interpret_structural.py
+# Population: NMD test transcripts only (n = `r format(n_nmd, big.mark = ",")`)
+
+rank_data <- imp_rank %>%
+  filter(grepl("^rank_", stratification)) %>%
+  mutate(rank = as.integer(gsub("rank_", "", stratification)))
+
+p_rank_hm <- rank_data %>%
+  ggplot(aes(x = factor(rank), y = feature, fill = mean_abs_gxi)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.3f", mean_abs_gxi)), size = 2.5) +
+  scale_fill_gradient(low = "white", high = "#d95f02", name = "|grad x input|") +
+  labs(title = "ORF Feature Importance by Rank (NMD class, grad x input)",
+       subtitle = "Rank 0 = priority ORF (ref CDS > SQANTI CDS > top Kozak). Importance drops sharply after rank 0.",
+       x = "ORF rank", y = NULL)
+
+save_fig(p_rank_hm, "fig2b_rank_heatmap", width = 10, height = 6)
+```
+
+**Variable definitions (Figure 2b):**
+
+- **ORF rank (X-axis):** Position in the priority ordering. Rank 0 = ref CDS ORF (if available), then SQANTI CDS, then top Kozak. Ranks 1-9 filled by descending Kozak score.
+- **Color (|grad x input|):** Brighter = more important. Values are directly comparable across features and ranks.
+
+<details><summary>Table 2b: Importance by rank</summary>
+```{r table2b}
+render_dt(rank_data %>% mutate(across(where(is.numeric), ~round(., 4))),
+          caption = "Table 2b: ORF feature importance by rank (NMD transcripts)")
+```
+</details>
+
+**Key observations (data):**
+
+- **`ref_downstream_ejc`** dominates (|grad x input| = `r round(tx_imp$mean_abs_gxi[tx_imp$feature == "ref_downstream_ejc"], 3)`), consistent with PTC-mediated NMD being the primary mechanism **(literature: Lykke-Andersen & Jensen, 2015)**.
+- ORF-level importance concentrates at **rank 0** — by rank 2, all features are below 0.05. The model overwhelmingly makes its decision from the priority ORF.
+- Sequence channels contribute modestly; the **junction channel** in the stop branch is the strongest sequence signal.
+
+---
+
+# 3. Sequence Motifs {#sec3-motifs}
+
+**Question:** What sequence-level patterns has the model learned?
+
+**Population:** DeepSHAP computed on 2,000 test samples (~313 NMD, ~1,687 Control) per replicate, 5 replicates total. The reference baseline is 100 randomly sampled training transcripts (~15% NMD prevalence). Attributions measure deviation from the typical training transcript.
+
+```{r sec3-stability-note, eval=has_stability, results='asis'}
+nuc_cv <- shap_stability %>%
+  filter(channel %in% c("A", "C", "G", "T")) %>% pull(cv_nmd)
+junc_cv <- shap_stability %>%
+  filter(channel == "junction", branch == "stop") %>% pull(cv_nmd)
+cat(sprintf("**Attribution stability:** All DeepSHAP values in this section are means across 5 independent replicates. Nucleotide channel CVs = %.1f--%.1f%%; junction channel CV = %.1f%%.\n",
+            100 * min(nuc_cv), 100 * max(nuc_cv), 100 * junc_cv))
+```
+
+## 3.1 Kozak Context at the Start Codon {#sec3-kozak}
+
+```{r fig3a-kozak-logo, eval=has_motif_logos, fig.width=10, fig.height=8}
+# ── Data provenance ──
+# Source: motif_logo_atg_{shap_run_tag}.tsv — produced by 07_motif_analysis.py
+#   from deepshap_atg_{tag}.npz (DeepSHAP on rank-0 ORF ATG window)
+# Methods: METHODS.md § "DeepSHAP Sequence Interpretation"
+
+kozak_range <- motif_atg %>% filter(relative_position >= -6, relative_position <= 6)
+positions <- sort(unique(kozak_range$relative_position))
+nuc_order <- c("A", "C", "G", "T")
+
+# Build matrices for ggseqlogo
+nmd_mat <- matrix(0, nrow = 4, ncol = length(positions),
+                  dimnames = list(nuc_order, positions))
+ctrl_mat <- matrix(0, nrow = 4, ncol = length(positions),
+                   dimnames = list(nuc_order, positions))
+for (i in seq_along(positions)) {
+  pos <- positions[i]
+  for (j in seq_along(nuc_order)) {
+    v_n <- kozak_range$nmd_mean_contrib[kozak_range$relative_position == pos &
+                                         kozak_range$channel == nuc_order[j]]
+    v_c <- kozak_range$ctrl_mean_contrib[kozak_range$relative_position == pos &
+                                          kozak_range$channel == nuc_order[j]]
+    if (length(v_n) == 1) nmd_mat[j, i] <- v_n
+    if (length(v_c) == 1) ctrl_mat[j, i] <- v_c
+  }
+}
+
+pos_labels <- as.character(positions)
+# Standard Kozak numbering: A of ATG = +1, so our position 0 = Kozak +1
+# Kozak -3 = our -3, Kozak -1 = our -1, Kozak +4 = our +3
+pos_labels[positions == -3] <- "-3*"
+pos_labels[positions == -1] <- "-1*"
+pos_labels[positions == 3]  <- "+4*"
+# Mark ATG positions
+pos_labels[positions == 0] <- "A(+1)"
+pos_labels[positions == 1] <- "T(+2)"
+pos_labels[positions == 2] <- "G(+3)"
+
+p_kz_nmd <- ggseqlogo(nmd_mat, method = "custom", seq_type = "dna") +
+  scale_x_continuous(breaks = 1:length(positions), labels = pos_labels) +
+  annotate("rect", xmin = which(positions == 0) - 0.5, xmax = which(positions == 2) + 0.5,
+           ymin = -Inf, ymax = Inf, fill = "grey90", alpha = 0.3) +
+  labs(title = sprintf("Kozak Context — NMD (n=%d, SHAP x input, +/-6bp)", motif_atg$n_nmd[1]),
+       subtitle = "Letter height = attribution. * = canonical Kozak. Grey = ATG codon. Positive = toward NMD.",
+       x = "Position relative to ATG", y = "Mean SHAP x input")
+
+p_kz_ctrl <- ggseqlogo(ctrl_mat, method = "custom", seq_type = "dna") +
+  scale_x_continuous(breaks = 1:length(positions), labels = pos_labels) +
+  annotate("rect", xmin = which(positions == 0) - 0.5, xmax = which(positions == 2) + 0.5,
+           ymin = -Inf, ymax = Inf, fill = "grey90", alpha = 0.3) +
+  labs(title = sprintf("Kozak Context — Control (n=%d)", motif_atg$n_ctrl[1]),
+       subtitle = "Direction REVERSED: strong Kozak pushes AWAY from NMD in controls.",
+       x = "Position relative to ATG", y = "Mean SHAP x input")
+
+save_fig(p_kz_nmd / p_kz_ctrl, "fig3a_kozak_logo", height = 8)
+```
+
+**Variable definitions:** Letter height = mean signed SHAP x input. Positive (upward) = pushes toward NMD. Numbering follows standard Kozak convention: A of ATG = +1. * marks canonical Kozak positions: **-3** (purine A/G preferred), **-1** (C preferred), **+4** (first nt after ATG, G preferred) **(literature: Kozak, 1987)**. Grey shading = ATG start codon (+1, +2, +3).
+
+<details><summary>Table 3a: Kozak SHAP data</summary>
+```{r table3a, eval=has_motif_logos}
+render_dt(kozak_range %>% mutate(across(where(is.numeric), ~round(., 6))),
+          caption = "Table 3a: Per-nucleotide SHAP at Kozak positions")
+```
+</details>
+
+**Observations:**
+
+- **(Data)** A at position -3 (the canonical Kozak purine position) is the strongest single-position signal in the ATG branch. It pushes strongly toward NMD (+0.022) but is near zero in controls (+0.002) — the model has learned that A at -3 is an NMD-associated signal. C at position -1 is the second strongest (+0.009 in NMD, near zero in controls). Position +4 shows negative SHAP in both classes.
+- **(Data)** Direction reversal is only clear at position -3 (positive in NMD, slightly negative in controls). Positions -1 and +4 do not show clean reversal.
+- **(Hypothesis)** The strong A at -3 signal in NMD may reflect a combination of genuine Kozak context recognition and the broader GC/AT composition bias of coding sequence upstream of the ATG (see Section 3.5). Disentangling these would require controlling for local nucleotide composition.
+
+## 3.2 Stop Codon Identity {#sec3-stop-codon}
+
+```{r fig3b-stop-codon, eval=has_sc, fig.width=7, fig.height=6}
+# ── Data provenance ──
+# Source: stop_codon_preference_{shap_run_tag}.tsv — produced by analysis script
+# Population: 2,000 DeepSHAP samples (313 NMD, 1,687 Control)
+
+sc <- sc_data %>% filter(stop_codon %in% c("TGA", "TAA", "TAG")) %>%
+  mutate(stop_codon = factor(stop_codon, levels = c("TGA", "TAA", "TAG")))
+
+freq <- sc %>%
+  group_by(class, stop_codon) %>%
+  summarise(n = n(), mean_shap = mean(signed_shap), .groups = "drop") %>%
+  group_by(class) %>% mutate(pct = n / sum(n)) %>% ungroup()
+
+# Chi-squared test on the 3x2 contingency table (stop codon x NMD/Control)
+cont_table <- sc %>%
+  count(class, stop_codon) %>%
+  pivot_wider(names_from = class, values_from = n) %>%
+  tibble::column_to_rownames("stop_codon") %>%
+  as.matrix()
+chi_test <- chisq.test(cont_table)
+
+# Per-codon Fisher exact tests (each codon vs the other two combined)
+fisher_results <- lapply(c("TGA", "TAA", "TAG"), function(codon) {
+  sc_binary <- sc %>% mutate(is_codon = stop_codon == codon)
+  tbl <- table(sc_binary$is_codon, sc_binary$class)
+  ft <- fisher.test(tbl)
+  data.frame(codon = codon, OR = round(ft$estimate, 2),
+             p_value = ft$p.value, stringsAsFactors = FALSE)
+})
+fisher_df <- bind_rows(fisher_results) %>%
+  mutate(p_label = ifelse(p_value < 0.001, "***",
+                   ifelse(p_value < 0.01, "**",
+                   ifelse(p_value < 0.05, "*", "ns"))),
+         p_formatted = ifelse(p_value < 0.001,
+                              sprintf("p=%.1e", p_value),
+                              sprintf("p=%.3f", p_value)))
+
+# Merge significance into freq for annotation
+freq <- freq %>%
+  left_join(fisher_df %>% select(codon, p_label, p_formatted, OR),
+            by = c("stop_codon" = "codon"))
+
+p_sc <- freq %>%
+  ggplot(aes(x = stop_codon, y = pct, fill = class)) +
+  geom_col(position = "dodge", width = 0.6) +
+  geom_text(aes(label = sprintf("%.1f%%", 100*pct)),
+            position = position_dodge(width = 0.6), vjust = -0.3, size = 3.5) +
+  # Add significance brackets at top
+  geom_text(data = fisher_df,
+            aes(x = codon, y = 0.66, fill = NULL,
+                label = sprintf("%s (OR=%.2f)", p_label, OR)),
+            size = 3, color = "grey30") +
+  scale_fill_manual(values = pal) +
+  scale_y_continuous(labels = percent_format(), limits = c(0, 0.72)) +
+  labs(title = "Stop Codon Usage: NMD vs Control",
+       subtitle = sprintf("Rank-0 ORF. Chi-squared %s = %.1f, %s. Fisher exact per codon (NMD vs Control).",
+                          ifelse(chi_test$p.value < 0.001, "p < 0.001",
+                                 sprintf("p = %.3f", chi_test$p.value)),
+                          chi_test$statistic,
+                          ifelse(chi_test$p.value < 0.001, sprintf("p = %.1e", chi_test$p.value),
+                                 sprintf("p = %.3f", chi_test$p.value))),
+       x = "Stop codon", y = "Frequency", fill = NULL) +
+  theme(legend.position = "top")
+
+save_fig(p_sc, "fig3b_stop_codon", width = 7, height = 6)
+```
+
+**Variable definitions:** TGA, TAA, TAG are the three standard stop codons. TGA has the highest readthrough rate; TAA is the most efficient **(literature: Cridge et al., 2018)**. Bars show frequency among rank-0 ORFs in the DeepSHAP sample set.
+
+**Observations:**
+
+- **(Data)** TGA is enriched in NMD (58% vs 47%). TAA and TAG are both depleted. The model assigns positive SHAP to TGA, negative to TAA and TAG.
+
+## 3.3 Splice Site Motif at 3'UTR Junctions {#sec3-junction-motif}
+
+```{r fig3c-junction-logo, eval=has_motif_logos, fig.width=10, fig.height=8}
+# ── Data provenance ──
+# Source: motif_logos_stop_{shap_run_tag}.tsv — produced by 07_motif_analysis.py
+# Population: NMD samples with >=1 exon junction in visible 3'UTR (n varies by transcript)
+
+junc_sub <- motif_stop %>% filter(landmark == "first_3utr_junction")
+
+if (nrow(junc_sub) > 0) {
+  junc_positions <- sort(unique(junc_sub$relative_position))
+
+  junc_nmd_mat <- matrix(0, nrow = 4, ncol = length(junc_positions),
+                          dimnames = list(nuc_order, junc_positions))
+  junc_ctrl_mat <- matrix(0, nrow = 4, ncol = length(junc_positions),
+                           dimnames = list(nuc_order, junc_positions))
+  for (i in seq_along(junc_positions)) {
+    pos <- junc_positions[i]
+    for (j in seq_along(nuc_order)) {
+      v_n <- junc_sub$nmd_mean_contrib[junc_sub$relative_position == pos &
+                                        junc_sub$channel == nuc_order[j]]
+      v_c <- junc_sub$ctrl_mean_contrib[junc_sub$relative_position == pos &
+                                         junc_sub$channel == nuc_order[j]]
+      if (length(v_n) == 1) junc_nmd_mat[j, i] <- v_n
+      if (length(v_c) == 1) junc_ctrl_mat[j, i] <- v_c
+    }
+  }
+
+  # Standard splice site numbering: no position 0.
+  # -1 = last nt of upstream exon, +1 = first nt of downstream exon.
+  # Our relative_position 0 = standard +1, relative_position -1 = standard -1.
+  junc_pos_labels <- ifelse(junc_positions >= 0,
+                             as.character(junc_positions + 1),
+                             as.character(junc_positions))
+  junc_pos_labels[junc_positions == -2] <- "-2\n(C)"
+  junc_pos_labels[junc_positions == -1] <- "-1\n(A)"
+  junc_pos_labels[junc_positions == 0]  <- "+1\njxn(G)"
+  junc_pos_labels[junc_positions == 1]  <- "+2\n(G)"
+  junc_pos_labels[junc_positions == 2]  <- "+3\n(T)"
+
+  # Only show labels at every 3rd position + the key ones to avoid crowding
+  show_idx <- c(which(junc_positions %% 3 == 0),
+                which(junc_positions %in% c(-2, -1, 0, 1, 2)))
+  show_idx <- sort(unique(show_idx))
+  sparse_labels <- rep("", length(junc_positions))
+  sparse_labels[show_idx] <- junc_pos_labels[show_idx]
+
+  n_nmd_junc <- junc_sub$n_nmd[1]
+  jxn_x <- which(junc_positions == 0)
+
+  p_junc_nmd <- ggseqlogo(junc_nmd_mat, method = "custom", seq_type = "dna") +
+    scale_x_continuous(breaks = 1:length(junc_positions), labels = sparse_labels) +
+    annotate("segment", x = jxn_x - 0.5, xend = jxn_x - 0.5,
+             y = -Inf, yend = Inf, linetype = "dashed", color = "red", linewidth = 0.8) +
+    annotate("text", x = jxn_x - 2, y = max(junc_nmd_mat) * 0.9,
+             label = "upstream exon", size = 2.5, color = "grey40", hjust = 1) +
+    annotate("text", x = jxn_x + 2, y = max(junc_nmd_mat) * 0.9,
+             label = "downstream exon", size = 2.5, color = "grey40", hjust = 0) +
+    labs(title = sprintf("First 3'UTR Exon Junction — NMD (n=%d, +/-15bp)", n_nmd_junc),
+         subtitle = "Red line = exon-exon junction. Pattern: ...A | G(G)T... All positive = pushes toward NMD.",
+         x = "Position relative to junction (bp)", y = "Mean SHAP x input")
+
+  p_junc_ctrl <- ggseqlogo(junc_ctrl_mat, method = "custom", seq_type = "dna") +
+    scale_x_continuous(breaks = 1:length(junc_positions), labels = sparse_labels) +
+    annotate("segment", x = jxn_x - 0.5, xend = jxn_x - 0.5,
+             y = -Inf, yend = Inf, linetype = "dashed", color = "red", linewidth = 0.8) +
+    labs(title = sprintf("First 3'UTR Exon Junction — Control (n=%d)", junc_sub$n_ctrl[1]),
+         x = "Position relative to junction (bp)", y = "Mean SHAP x input")
+
+  save_fig(p_junc_nmd / p_junc_ctrl, "fig3c_junction_logo", height = 8)
+}
+```
+
+**Variable definitions:** Each sample contributes its own first 3'UTR junction location, aligned to position 0. In the processed mRNA (which is what the model sees), the junction is the ligation point between exons after intron removal. The dominant pattern is **...A | G(G)...**: position -1 = A (65% freq, last base of upstream exon), position 0 = G (82%, first base of downstream exon). This reflects the processed remnant of the canonical genomic splice site (exon-AG | GT-intron). n varies because not all transcripts have junctions within the visible stop window.
+
+## 3.4 EJC Dose-Response and Ordinal Importance {#sec3-ejc}
+
+```{r fig3d-ejc-analysis, eval=has_junc_ord, fig.width=10, fig.height=9}
+# ── Data provenance ──
+# Panel A: predictions_{tag}.tsv + selected_orfs.tsv — structural features
+#   Population: all `r format(n_nmd, big.mark = ",")` NMD test transcripts
+# Panel B: junction_by_ordinal_{shap_run_tag}.tsv — DeepSHAP
+#   Population: 313 NMD samples from DeepSHAP subset
+
+ejc_levels <- c("EJC 1", "EJC 2", "EJC 3", "EJC 4", "EJC 5+")
+
+# Panel A: P(NMD) by EJC count
+rank0_ejc <- test_rank0 %>%
+  filter(label == 1) %>%
+  mutate(n_ejc_capped = pmin(n_downstream_ejc, 5),
+         ejc_label = ifelse(n_ejc_capped == 5, "5+", as.character(n_ejc_capped)))
+
+ejc_summary <- rank0_ejc %>%
+  group_by(n_ejc_capped, ejc_label) %>%
+  summarise(n = n(), mean_prob = mean(prob), se = sd(prob)/sqrt(n()), .groups = "drop")
+
+p_dose <- ejc_summary %>%
+  ggplot(aes(x = ejc_label, y = mean_prob)) +
+  geom_col(fill = "#ef8a62", width = 0.65) +
+  geom_errorbar(aes(ymin = mean_prob - se, ymax = pmin(mean_prob + se, 1)), width = 0.15) +
+  geom_text(aes(y = 0.03, label = sprintf("n=%d", n)), size = 2.5, color = "white") +
+  scale_y_continuous(limits = c(0, 1.02), labels = percent_format()) +
+  labs(title = "A. NMD Prediction by Downstream EJC Count",
+       subtitle = sprintf("Mean P(NMD) +/- SE. n = %s NMD transcripts, STOP=1000 model.",
+                          format(n_nmd, big.mark = ",")),
+       x = "Number of downstream EJCs (rank-0 ORF)", y = "Mean P(NMD)") +
+  theme(panel.grid.minor = element_blank(),
+        plot.title = element_text(face = "bold", size = 12))
+
+# Panel B: SHAP by ordinal (loess smoothed)
+nmd_raw <- junc_raw %>%
+  filter(class == "NMD") %>%
+  mutate(ejc_label = factor(ejc_label, levels = ejc_levels))
+
+sufficient <- nmd_raw %>% count(ejc_label) %>% filter(n >= 20) %>% pull(ejc_label)
+
+p_shap_ord <- nmd_raw %>%
+  filter(ejc_label %in% sufficient) %>%
+  ggplot(aes(x = distance_from_stop, y = abs_shap, color = ejc_label)) +
+  geom_smooth(method = "loess", span = 0.5, se = TRUE, alpha = 0.15, linewidth = 1) +
+  scale_color_manual(values = ejc_pal) +
+  scale_x_continuous(breaks = seq(0, 500, 100)) +
+  labs(title = "B. Junction SHAP by EJC Order and Distance (NMD, DeepSHAP)",
+       subtitle = sprintf("Loess-smoothed |SHAP| with 95%% CI. n = %d NMD samples in DeepSHAP subset.",
+                          sum(junc_raw$class == "NMD" & !duplicated(junc_raw$sample_idx))),
+       x = "Distance from stop codon (bp)", y = "Mean |SHAP| at junction", color = NULL) +
+  theme(legend.position = "right", panel.grid.minor = element_blank(),
+        plot.title = element_text(face = "bold", size = 12))
+
+save_fig(p_dose / p_shap_ord, "fig3d_ejc_analysis", width = 10, height = 9)
+```
+
+**Variable definitions:**
+
+- **Panel A — n_downstream_ejc:** Number of exon-exon junctions downstream of the rank-0 ORF's stop codon (from structural features, all `r format(n_nmd, big.mark = ",")` NMD test transcripts).
+- **Panel B — EJC 1/2/3/4:** The 1st, 2nd, 3rd, 4th exon-exon junction encountered when moving downstream from the stop codon. Each junction's position varies across transcripts. Loess smoothing shows the trend in |SHAP| as a function of distance.
+
+**Observations:**
+
+- **(Data)** The largest prediction jump is 0→1 EJC (P(NMD) from 56% to 88%). Additional EJCs provide diminishing but real gains: 2 EJCs = 94%, 3 = 96%, 5+ = 97%.
+- **(Data)** Per-junction SHAP magnitude is roughly constant across distance and ordinal — the 1st and 4th EJC contribute similarly when present. The model treats each EJC as an additive NMD signal.
+
+## 3.5 GC Composition Gradient at the Coding-UTR Transition {#sec3-gc}
+
+```{r fig3e-gc-composition, eval=has_gc, fig.width=10, fig.height=5}
+# ── Data provenance ──
+# Source: gc_content_across_stop_window_{tag}.tsv — computed from DeepSHAP input sequences
+# Population: 2,000 DeepSHAP samples. GC content in 50bp sliding windows, step 10bp.
+
+p_gc <- gc_data %>%
+  ggplot(aes(x = rel_mid, y = mean_gc, color = class)) +
+  geom_line(linewidth = 0.8) +
+  geom_ribbon(aes(ymin = mean_gc - se_gc, ymax = mean_gc + se_gc, fill = class),
+              alpha = 0.15, color = NA) +
+  geom_vline(xintercept = 0, linetype = "dashed", alpha = 0.5) +
+  scale_color_manual(values = pal) +
+  scale_fill_manual(values = pal) +
+  scale_y_continuous(labels = percent_format()) +
+  annotate("text", x = -200, y = 0.52, label = "ORF body\n(coding)", size = 3, color = "grey40") +
+  annotate("text", x = 250, y = 0.52, label = "3'UTR", size = 3, color = "grey40") +
+  labs(title = "GC Content Across the Stop Codon Window (STOP=1000)",
+       subtitle = "50bp sliding window. Dashed line = stop codon. Ribbon = SE across samples.",
+       x = "Position relative to stop codon (bp)", y = "GC content",
+       color = NULL, fill = NULL) +
+  theme(legend.position = "top")
+
+save_fig(p_gc, "fig3e_gc_composition", width = 10, height = 5)
+```
+
+**Variable definitions:** GC content = fraction of C + G nucleotides in each 50bp window. Computed from the raw sequence inputs to the model (10-channel encoding, nucleotide channels only).
+
+**Observations:**
+
+- **(Data)** In controls, GC drops sharply at the stop codon (~48% → ~36%), reflecting the well-known composition difference between coding and UTR sequence. In NMD transcripts, the drop is attenuated (~50% → ~45%).
+- **(Hypothesis)** This "flat" GC profile in NMD transcripts is consistent with "UTR-ization" — when a PTC truncates the reading frame, the sequence between PTC and normal stop is structurally coding (GC-rich) but functionally 3'UTR. The model detects this compositional anomaly.
+
+## 3.6 Poly(A) Signal {#sec3-polya}
+
+```{r fig3f-polya, fig.width=9, fig.height=8}
+# ── Data provenance ──
+# Source: polya_sqanti_test_{tag}.tsv — poly(A) motif annotations from SQANTI3
+#   SQANTI identifies poly(A) motifs near the transcript 3' end using established
+#   motif sequences (AATAAA and 11 known variants). polyA_dist = distance of motif
+#   from transcript end (median ~ -20 nt).
+# Population: all `r format(n_test, big.mark = ",")` test transcripts
+
+pa_sqanti_path <- file.path(results_dir, paste0("polya_sqanti_test_", best_tag, ".tsv"))
+has_pa_sqanti <- file.exists(pa_sqanti_path)
+
+if (has_pa_sqanti) {
+  pa_sq <- read.delim(pa_sqanti_path) %>%
+    mutate(class = ifelse(label == 1, "NMD", "Control"),
+           has_polya = polyA_motif_found == "True")
+
+  # Panel A: poly(A) motif prevalence by class
+  pa_prev <- pa_sq %>%
+    group_by(class) %>%
+    summarise(n = n(), n_with = sum(has_polya, na.rm = TRUE),
+              pct = mean(has_polya, na.rm = TRUE), .groups = "drop")
+  # Fisher test (exclude NAs)
+  pa_sq_clean <- pa_sq %>% filter(!is.na(has_polya))
+  ft_pa <- fisher.test(table(pa_sq_clean$has_polya, pa_sq_clean$class))
+
+  p_pa1 <- pa_prev %>%
+    ggplot(aes(x = class, y = pct, fill = class)) +
+    geom_col(width = 0.5) +
+    geom_text(aes(label = sprintf("%d/%d\n(%.1f%%)", n_with, n, 100*pct)),
+              vjust = -0.2, size = 3.5) +
+    scale_fill_manual(values = pal) +
+    scale_y_continuous(labels = percent_format(), limits = c(0, 1)) +
+    labs(title = "A. Poly(A) Motif Prevalence (SQANTI3 annotation)",
+         subtitle = sprintf("Fisher exact: OR=%.2f, %s. Motif identified near transcript 3' end.",
+                            ft_pa$estimate,
+                            ifelse(ft_pa$p.value < 0.001, sprintf("p=%.1e", ft_pa$p.value),
+                                   sprintf("p=%.3f", ft_pa$p.value))),
+         x = NULL, y = "Fraction with poly(A) motif", fill = NULL) +
+    guides(fill = "none")
+
+  # Panel B: motif type distribution among those with poly(A)
+  top_motifs <- c("AATAAA", "ATTAAA", "AGTAAA", "TATAAA")
+  pa_motif_freq <- pa_sq %>%
+    filter(has_polya, polyA_motif %in% top_motifs) %>%
+    mutate(polyA_motif = factor(polyA_motif, levels = top_motifs)) %>%
+    group_by(class, polyA_motif) %>%
+    summarise(n = n(), .groups = "drop") %>%
+    group_by(class) %>%
+    mutate(pct = n / sum(n)) %>% ungroup()
+
+  p_pa2 <- pa_motif_freq %>%
+    ggplot(aes(x = polyA_motif, y = pct, fill = class)) +
+    geom_col(position = "dodge", width = 0.6) +
+    geom_text(aes(label = sprintf("%.0f%%", 100*pct)),
+              position = position_dodge(width = 0.6), vjust = -0.3, size = 3) +
+    scale_fill_manual(values = pal) +
+    scale_y_continuous(labels = percent_format()) +
+    labs(title = "B. Poly(A) Motif Type Distribution",
+         subtitle = "Among transcripts with a detected poly(A) motif. Top 4 motifs shown.",
+         x = "Poly(A) motif", y = "Fraction (within poly(A)+ transcripts)", fill = NULL) +
+    theme(legend.position = "top")
+
+  save_fig(p_pa1 / p_pa2, "fig3f_polya", width = 9, height = 8)
+}
+```
+
+**Variable definitions:**
+
+- **Poly(A) motif detection:** SQANTI3 identifies poly(A) signal motifs near the transcript 3' end (median distance = ~20 nt upstream of the 3' terminus). This is the established transcript-level annotation, not a window-based search.
+- **AATAAA:** Canonical poly(A) signal. ATTAAA, AGTAAA, TATAAA are the most common variants.
+- **Panel A** shows overall prevalence; **Panel B** shows the motif type breakdown among transcripts with a detected motif.
+
+**Observations:**
+
+- **(Data)** Poly(A) motif prevalence is nearly identical between NMD (`r if(has_pa_sqanti) round(100 * pa_prev$pct[pa_prev$class == "NMD"], 1) else "~85"`%) and Control (`r if(has_pa_sqanti) round(100 * pa_prev$pct[pa_prev$class == "Control"], 1) else "~86"`%). The canonical AATAAA accounts for ~51% of motifs in both classes.
+- **(Data)** Despite similar poly(A) prevalence, the DeepSHAP analysis (Section 3.5) showed that poly(A)-like sequences within the model's stop window carry negative SHAP (pushing away from NMD). This suggests the model uses the *position* of poly(A)-like sequences relative to the stop codon, not their presence at the transcript level, as a compositional cue distinguishing genuine 3'UTR from UTR-ized former CDS.
+
+<details><summary>DeepSHAP stability table (5 replicates)</summary>
+```{r shap-stability-table, eval=has_stability}
+render_dt(shap_stability %>%
+            select(branch, channel, mean_abs_shap_nmd_mean, mean_abs_shap_nmd_std, cv_nmd) %>%
+            mutate(across(where(is.numeric), ~round(., 4))) %>%
+            rename(mean_shap_nmd = mean_abs_shap_nmd_mean,
+                   sd_shap_nmd = mean_abs_shap_nmd_std),
+          caption = "DeepSHAP stability: mean |SHAP| and CV across 5 replicates (NMD class)")
+```
+</details>
+
+---
+
+# 4. Attention Distribution — Dominant ORF vs Multi-ORF {#sec4-attention}
+
+**Question:** Does the model select a single dominant ORF or distribute attention across multiple?
+
+**Population:** `r format(n_test, big.mark = ",")` test transcripts, each with up to 10 candidate ORFs.
+
+```{r fig4a-entropy, fig.height=5}
+# ── Data provenance ──
+# Source: attention_entropy_{tag}.tsv — produced by 04_interpret_attention.py
+# Methods: METHODS.md § "Attention Analysis > Attention entropy"
+
+entropy_summary <- attn_entropy %>%
+  mutate(class = ifelse(label == 1, "NMD", "Control"),
+         effective_orfs = 2^attn_entropy)
+
+p_entropy <- entropy_summary %>%
+  ggplot(aes(x = attn_entropy, fill = class)) +
+  geom_density(alpha = 0.6) +
+  scale_fill_manual(values = pal) +
+  labs(title = "Attention Entropy: NMD vs Control",
+       subtitle = sprintf("Shannon entropy (bits). Higher = more distributed. n = %s transcripts.",
+                          format(n_test, big.mark = ",")),
+       x = "Attention entropy (bits)", y = "Density", fill = NULL)
+
+save_fig(p_entropy, "fig4a_entropy")
+```
+
+**Variable definitions:**
+
+- **Attention entropy:** Shannon entropy (base 2) of the attention weight vector. 0 bits = all attention on one ORF. log2(K) bits = uniform. "Effective ORFs" = 2^entropy.
+- **Attention weight:** Softmax-normalized score per ORF (sums to 1). Measures ORF selection, NOT prediction direction.
+
+<details><summary>Table 4: Entropy statistics</summary>
+```{r table4-entropy}
+ent_stats <- entropy_summary %>%
+  group_by(class) %>%
+  summarise(n = n(), mean_entropy = round(mean(attn_entropy), 3),
+            median_entropy = round(median(attn_entropy), 3),
+            mean_eff_orfs = round(mean(effective_orfs), 2),
+            pct_rank0_dominant = round(100 * mean(argmax_orf == 0), 1),
+            .groups = "drop")
+render_dt(ent_stats, caption = "Table 4: Attention entropy by NMD status")
+```
+</details>
+
+```{r fig4b-attn-rank, fig.height=5}
+attn_with_class <- attn_weights %>%
+  left_join(preds %>% select(isoform_id, label), by = "isoform_id") %>%
+  mutate(class = ifelse(label == 1, "NMD", "Control"))
+
+p_attn <- attn_with_class %>%
+  ggplot(aes(x = factor(orf_rank), y = attn_weight, fill = class)) +
+  geom_boxplot(outlier.size = 0.2, alpha = 0.7) +
+  scale_fill_manual(values = pal) +
+  labs(title = "Attention Weights by ORF Rank",
+       subtitle = "Rank 0 = priority ORF. Attention concentrates heavily on rank 0.",
+       x = "ORF rank", y = "Attention weight", fill = NULL)
+
+save_fig(p_attn, "fig4b_attention_by_rank")
+```
+
+```{r table4b-orf-composition}
+# ORF selection reason breakdown for ranks 0 and 1
+rank01_comp <- test_orfs %>%
+  filter(orf_rank %in% c(0, 1)) %>%
+  count(nmd_status, orf_rank, selection_reason) %>%
+  group_by(nmd_status, orf_rank) %>%
+  mutate(pct = round(100 * n / sum(n), 1)) %>% ungroup()
+
+render_dt(rank01_comp,
+          caption = "Table 4b: ORF selection reason by rank and NMD status (ref_cds / sqanti_cds / kozak)")
+```
+
+**Observations:**
+
+- **(Data)** The model strongly favors a **dominant ORF**: rank 0 receives `r ent_stats$pct_rank0_dominant[ent_stats$class == "NMD"]`% of top-attention in NMD, `r ent_stats$pct_rank0_dominant[ent_stats$class == "Control"]`% in controls.
+- **(Data)** Entropy is similar between classes (NMD: `r ent_stats$mean_entropy[ent_stats$class == "NMD"]` bits, Control: `r ent_stats$mean_entropy[ent_stats$class == "Control"]` bits). No evidence for "statistical ORF sampling" — the model treats NMD prediction as a single-ORF problem.
+
+---
+
+# 5. Does 3'UTR Length Matter? {#sec5-utr3}
+
+**Question:** Is 3'UTR length an independent NMD signal, or confounded by PTC-mediated "UTR-ization"?
+
+**Population:** `r format(n_test, big.mark = ",")` test transcripts, stratified by reference CDS availability and PTC status.
+
+**Measurement definitions:**
+
+- **Naive 3'UTR:** transcript length minus rank-0 ORF stop position. For PTC+ transcripts, includes former coding sequence.
+- **Corrected 3'UTR:** naive minus `(ref_orf_length - comp_orf_length_from_ref_atg)`. Removes the former-CDS inflation. Only computable when reference ATG is available.
+
+```{r sec5-utr3-data}
+# ── Data provenance ──
+# Source: selected_orfs.tsv + ref_cds_features.tsv + predictions_{tag}.tsv
+
+test_rank0_utr3 <- test_rank0 %>%
+  mutate(naive_utr3 = pmax(tx_length - orf_end, 0),
+         log_naive_utr3 = log1p(naive_utr3)) %>%
+  left_join(ref_features %>%
+              select(isoform_id, ref_atg_available, ref_downstream_ejc,
+                     ref_utr3_length, ref_orf_length, comp_orf_length_from_ref_atg),
+            by = "isoform_id") %>%
+  mutate(
+    former_cds_length = pmax(ref_orf_length - comp_orf_length_from_ref_atg, 0),
+    corrected_utr3 = pmax(ref_utr3_length - former_cds_length, 0),
+    stratum = case_when(
+      label == 0 ~ "Control",
+      label == 1 & ref_atg_available == 1 & ref_downstream_ejc > 0 ~
+        "NMD PTC+\n(ref ATG, downstream EJC)",
+      label == 1 & ref_atg_available == 1 & ref_downstream_ejc == 0 ~
+        "NMD PTC-\n(ref ATG, no EJC)",
+      label == 1 & ref_atg_available == 0 ~ "NMD\n(no ref ATG)",
+      TRUE ~ "NMD other"
+    )
+  )
+
+stratum_order <- c("Control",
+                    "NMD PTC+\n(ref ATG, downstream EJC)",
+                    "NMD PTC-\n(ref ATG, no EJC)",
+                    "NMD\n(no ref ATG)")
+```
+
+```{r fig5a-naive-vs-corrected, fig.height=6}
+ptc_data <- test_rank0_utr3 %>%
+  filter(stratum %in% stratum_order[1:3]) %>%
+  mutate(stratum = factor(stratum, levels = stratum_order)) %>%
+  select(isoform_id, stratum, naive_utr3, corrected_utr3) %>%
+  pivot_longer(cols = c(naive_utr3, corrected_utr3),
+               names_to = "measurement", values_to = "utr3_length") %>%
+  mutate(measurement = factor(measurement,
+                               levels = c("naive_utr3", "corrected_utr3"),
+                               labels = c("Naive (from PTC/ORF stop)",
+                                           "Corrected (from normal gene stop)")),
+         log_utr3 = log1p(utr3_length))
+
+p_utr3 <- ptc_data %>%
+  ggplot(aes(x = stratum, y = log_utr3, fill = measurement)) +
+  geom_boxplot(alpha = 0.7, outlier.size = 0.3, position = position_dodge(width = 0.8)) +
+  scale_fill_manual(values = c("Naive (from PTC/ORF stop)" = "#fdae6b",
+                                "Corrected (from normal gene stop)" = "#31a354")) +
+  labs(title = "Naive vs Corrected 3'UTR Length",
+       subtitle = "Corrected removes former CDS between PTC and normal stop. Only shown where ref ATG available.",
+       x = NULL, y = "log(1 + 3'UTR length in bp)", fill = "Measurement") +
+  theme(legend.position = "top")
+
+save_fig(p_utr3, "fig5a_naive_vs_corrected", width = 10, height = 6)
+```
+
+**Variable definitions:**
+
+- **Naive (orange):** 3'UTR from the ORF's own stop to transcript end. Inflated for PTC+ by former CDS.
+- **Corrected (green):** Subtracts the former-CDS (ref_orf_length - comp_orf_length_from_ref_atg).
+- **NMD PTC+:** NMD transcripts with ref ATG available AND >=1 downstream EJC.
+- **NMD PTC-:** NMD transcripts with ref ATG available but NO downstream EJC.
+
+<details><summary>Table 5: 3'UTR statistics</summary>
+```{r table5-utr3}
+utr3_stats <- test_rank0_utr3 %>%
+  filter(stratum %in% stratum_order) %>%
+  group_by(stratum) %>%
+  summarise(n = n(),
+            median_naive_bp = round(median(naive_utr3)),
+            median_corrected_bp = round(median(corrected_utr3, na.rm = TRUE)),
+            median_former_cds_bp = round(median(former_cds_length, na.rm = TRUE)),
+            .groups = "drop")
+render_dt(utr3_stats, caption = "Table 5: 3'UTR length by NMD stratum (bp)")
+```
+</details>
+
+**Observations:**
+
+- **(Data)** PTC+ NMD transcripts have inflated naive 3'UTRs (median `r utr3_stats$median_naive_bp[grepl("PTC\\+", utr3_stats$stratum)]` bp). After correction, the true 3'UTR (median `r utr3_stats$median_corrected_bp[grepl("PTC\\+", utr3_stats$stratum)]` bp) is comparable to controls (`r utr3_stats$median_corrected_bp[utr3_stats$stratum == "Control"]` bp).
+- **(Data)** PTC- NMD transcripts have the **shortest** 3'UTRs (median `r utr3_stats$median_naive_bp[grepl("PTC-", utr3_stats$stratum)]` bp), arguing against the long-3'UTR hypothesis.
+- **(Literature)** The "faux UTR" model proposes long 3'UTRs as an EJC-independent NMD trigger (Buhler et al., 2006). Our data does not support this — corrected 3'UTRs of NMD transcripts are not longer than controls.
+
+---
+
+# 6. Model Failure Analysis {#sec6-errors}
+
+**Question:** What isoforms does the model fail to predict?
+
+**Population:** `r format(n_test, big.mark = ",")` test transcripts at threshold = 0.5.
+
+```{r sec6-classify}
+preds <- preds %>%
+  mutate(predicted = ifelse(prob > 0.5, 1, 0),
+         outcome = case_when(
+           label == 1 & predicted == 1 ~ "TP",
+           label == 1 & predicted == 0 ~ "FN",
+           label == 0 & predicted == 1 ~ "FP",
+           label == 0 & predicted == 0 ~ "TN"
+         ))
+
+n_tp <- sum(preds$outcome == "TP"); n_fn <- sum(preds$outcome == "FN")
+n_fp <- sum(preds$outcome == "FP"); n_tn <- sum(preds$outcome == "TN")
+sensitivity <- round(100 * n_tp / (n_tp + n_fn), 1)
+specificity <- round(100 * n_tn / (n_tn + n_fp), 1)
+```
+
+**Confusion matrix (threshold = 0.5):** TP = `r n_tp`, FN = `r n_fn`, FP = `r n_fp`, TN = `r n_tn`. Sensitivity = `r sensitivity`%, Specificity = `r specificity`%.
+
+```{r fig6a-calibration}
+cal_data <- preds %>%
+  mutate(prob_bin = cut(prob, breaks = seq(0, 1, 0.1), include.lowest = TRUE)) %>%
+  group_by(prob_bin) %>%
+  summarise(mean_pred = mean(prob), obs_rate = mean(label), n = n(), .groups = "drop")
+
+p_cal <- cal_data %>%
+  ggplot(aes(x = mean_pred, y = obs_rate)) +
+  geom_point(aes(size = n), alpha = 0.7) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", alpha = 0.5) +
+  scale_size_continuous(range = c(2, 8), name = "n transcripts") +
+  labs(title = "Calibration Plot",
+       subtitle = "Predicted probability vs observed NMD rate in decile bins.",
+       x = "Mean predicted P(NMD)", y = "Observed NMD rate") +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1))
+
+save_fig(p_cal, "fig6a_calibration")
+```
+
+```{r fig6b-features-by-outcome, fig.height=8}
+outcome_features <- test_rank0 %>%
+  left_join(preds %>% select(isoform_id, outcome), by = "isoform_id") %>%
+  select(isoform_id, outcome, has_downstream_ejc, is_ref_cds,
+         n_downstream_ejc, orf_length) %>%
+  pivot_longer(-c(isoform_id, outcome), names_to = "feature", values_to = "value")
+
+p_feat <- outcome_features %>%
+  filter(feature %in% c("has_downstream_ejc", "is_ref_cds",
+                          "n_downstream_ejc", "orf_length")) %>%
+  ggplot(aes(x = outcome, y = value, fill = outcome)) +
+  geom_violin(alpha = 0.7, scale = "width") +
+  geom_boxplot(width = 0.15, fill = "white", alpha = 0.5, outlier.size = 0.3) +
+  facet_wrap(~feature, scales = "free_y", ncol = 2) +
+  scale_fill_manual(values = c(TP = "#ef8a62", FN = "#d95f02",
+                                FP = "#67a9cf", TN = "#2166ac")) +
+  labs(title = "Key Features by Prediction Outcome",
+       subtitle = "TP/FN = NMD transcripts. FP/TN = Control transcripts.",
+       x = NULL, y = "Feature value") +
+  guides(fill = "none")
+
+save_fig(p_feat, "fig6b_features_by_outcome", height = 8)
+```
+
+**Variable definitions:**
+
+- **TP:** NMD correctly predicted (prob > 0.5). **FN:** NMD missed. **FP:** Control falsely flagged. **TN:** Control correct.
+- **Calibration plot:** Perfect calibration follows the diagonal. Point size = bin count.
+
+<details><summary>Table 6a: False Negative characterization</summary>
+```{r table6a-fn}
+fn_char <- test_rank0 %>%
+  left_join(preds %>% select(isoform_id, outcome), by = "isoform_id") %>%
+  filter(outcome == "FN") %>%
+  summarise(n = n(),
+            pct_ref_cds = round(100 * mean(is_ref_cds == 1), 1),
+            pct_downstream_ejc = round(100 * mean(has_downstream_ejc == 1), 1),
+            median_prob = round(median(prob), 3),
+            mean_orf_length = round(mean(orf_length)))
+render_dt(fn_char, caption = "Table 6a: False negatives (NMD predicted as non-NMD)")
+```
+</details>
+
+<details><summary>Table 6b: False Positive characterization</summary>
+```{r table6b-fp}
+fp_char <- test_rank0 %>%
+  left_join(preds %>% select(isoform_id, outcome), by = "isoform_id") %>%
+  filter(outcome == "FP") %>%
+  summarise(n = n(),
+            pct_ref_cds = round(100 * mean(is_ref_cds == 1), 1),
+            pct_downstream_ejc = round(100 * mean(has_downstream_ejc == 1), 1),
+            median_prob = round(median(prob), 3),
+            mean_orf_length = round(mean(orf_length)))
+render_dt(fp_char, caption = "Table 6b: False positives (non-NMD predicted as NMD)")
+```
+</details>
+
+```{r sec6-noptc, include=FALSE}
+n_noptc <- nrow(noptc)
+noptc_pct <- round(100 * n_noptc / n_nmd, 1)
+noptc_correct <- sum(noptc$prob > 0.5)
+noptc_mean_prob <- round(mean(noptc$prob), 3)
+```
+
+**No-PTC NMD isoforms:** `r n_noptc` of `r format(n_nmd, big.mark = ",")` NMD transcripts (`r noptc_pct`%) have no ORF with a downstream EJC. The model correctly predicts only `r noptc_correct` of `r n_noptc` as NMD (mean P(NMD) = `r noptc_mean_prob`). These transcripts cannot be explained by the PTC + EJC mechanism and likely represent EJC-independent NMD pathways **(literature: Metze et al., 2013)**.
+
+**Key observations:**
+
+- **(Data)** False negatives have lower downstream EJC rates (`r fn_char$pct_downstream_ejc`%) — the model fails when the PTC signature is absent.
+- **(Data)** False positives have elevated downstream EJC rates (`r fp_char$pct_downstream_ejc`%) — these are structurally NMD-like controls.
+- **(Data)** The `r nrow(noptc)` no-PTC NMD isoforms represent the model's hard ceiling — EJC-independent NMD that the current feature set cannot capture.
+
+---
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```
+
+---
+
+*Report generated with [Claude Code](https://claude.com/claude-code)*

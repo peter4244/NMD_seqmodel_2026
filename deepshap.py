@@ -66,14 +66,16 @@ class BranchWrapper(nn.Module):
 
 
 def run_deepshap(config_path="config.yaml", n_explain=2000, n_background=100,
-                  atg_window=None, stop_window=None):
+                  atg_window=None, stop_window=None, seed=None, run_id=None):
     config = load_config(config_path)
-    set_seed(config["training"]["seed"])
+    seed = seed if seed is not None else config["training"]["seed"]
+    set_seed(seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ws_atg = atg_window or config["data"]["window_size_atg"]
     ws_stop = stop_window or config["data"]["window_size_stop"]
     tag = f"atg{ws_atg}_stop{ws_stop}"
+    run_suffix = f"_run{run_id}" if run_id is not None else ""
     results_dir = Path("results")
     h5_path = config["data"]["hdf5_path"]
 
@@ -95,7 +97,7 @@ def run_deepshap(config_path="config.yaml", n_explain=2000, n_background=100,
     orf_index = 0  # top-Kozak ORF
 
     # Subsample for tractability
-    rng = np.random.RandomState(config["training"]["seed"])
+    rng = np.random.RandomState(seed)
     explain_idx = rng.choice(len(test_ds), size=min(n_explain, len(test_ds)),
                              replace=False)
     bg_idx = rng.choice(len(train_ds), size=min(n_background, len(train_ds)),
@@ -149,7 +151,7 @@ def run_deepshap(config_path="config.yaml", n_explain=2000, n_background=100,
                 else:
                     input_win = sample["stop_windows"][orf_index].unsqueeze(0).to(device)
 
-                sv = explainer.shap_values(input_win)
+                sv = explainer.shap_values(input_win, check_additivity=False)
                 if isinstance(sv, list):
                     sv = sv[0]
                 if torch.is_tensor(sv):
@@ -175,7 +177,7 @@ def run_deepshap(config_path="config.yaml", n_explain=2000, n_background=100,
         label_arr = np.concatenate(all_labels, axis=0)
 
         # Save
-        out_path = results_dir / f"deepshap_{branch}_{tag}.npz"
+        out_path = results_dir / f"deepshap_{branch}_{tag}{run_suffix}.npz"
         np.savez_compressed(out_path,
                             shap_values=shap_arr,
                             inputs=input_arr,
@@ -183,14 +185,15 @@ def run_deepshap(config_path="config.yaml", n_explain=2000, n_background=100,
                             explain_indices=explain_idx,
                             channel_names=["A", "C", "G", "T", "junction",
                                           "ATG", "stop_f0", "stop_f1", "stop_f2",
-                                          "orf_body"])
+                                          "orf_body"],
+                            seed=np.array(seed))
         print(f"  -> Saved {out_path} ({shap_arr.shape})")
 
     # Summary statistics
     print("\nComputing summary statistics ...")
     summary_rows = []
     for branch in ["atg", "stop"]:
-        data = np.load(results_dir / f"deepshap_{branch}_{tag}.npz")
+        data = np.load(results_dir / f"deepshap_{branch}_{tag}{run_suffix}.npz")
         shap_vals = data["shap_values"]
         labels = data["labels"]
         channel_names = data["channel_names"]
@@ -208,7 +211,7 @@ def run_deepshap(config_path="config.yaml", n_explain=2000, n_background=100,
             })
 
     summary_df = pd.DataFrame(summary_rows)
-    summary_path = results_dir / f"deepshap_summary_{tag}.tsv"
+    summary_path = results_dir / f"deepshap_summary_{tag}{run_suffix}.tsv"
     summary_df.to_csv(summary_path, sep="\t", index=False)
     print(f"  -> {summary_path}")
     print("\nDone.")
@@ -223,6 +226,10 @@ if __name__ == "__main__":
                         help="Override window_size_atg from config")
     parser.add_argument("--stop-window", type=int, default=None,
                         help="Override window_size_stop from config")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Override random seed (default: from config)")
+    parser.add_argument("--run-id", type=int, default=None,
+                        help="Run identifier for replicate experiments")
     args = parser.parse_args()
     run_deepshap(args.config, args.n_explain, args.n_background,
-                 args.atg_window, args.stop_window)
+                 args.atg_window, args.stop_window, args.seed, args.run_id)

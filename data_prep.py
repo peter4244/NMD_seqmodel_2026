@@ -35,7 +35,7 @@ SQANTI_CLASS_PATH = Path("/projects/talisman/shared-data/nmd/sqanti/results/"
                          "nmd_lungcells_classification.txt")
 
 MAX_ORFS = 10
-WINDOW_SIZES = [20, 100, 500]
+WINDOW_SIZES = [20, 100, 500, 1000, 2000]
 N_SEQ_CHANNELS = 10  # 4 nuc + junction + ATG + 3 frame-stop + ORF body
 HOLDOUT_CHRS = {"chr1", "chr3", "chr5", "chr7"}
 VAL_CHRS = {"chr2", "chr4"}
@@ -273,6 +273,7 @@ def load_cds_atg_positions(results_dir):
 # ORF selection and diagnostics
 # =============================================================================
 def select_top_orfs(orf_df, max_k=MAX_ORFS):
+    """Legacy: top-K by Kozak only. Replaced by select_priority_orfs()."""
     print(f"\nSelecting top-{max_k} ORFs per transcript by kozak_score ...")
     orf_df = orf_df.sort_values(["isoform_id", "kozak_score"],
                                 ascending=[True, False])
@@ -282,6 +283,110 @@ def select_top_orfs(orf_df, max_k=MAX_ORFS):
     print(f"  Kept {len(selected):,} ORFs across {n_tx:,} transcripts")
     sizes = selected.groupby("isoform_id").size()
     print(f"  ORFs per transcript: median={sizes.median():.0f}, mean={sizes.mean():.1f}")
+    return selected
+
+
+def select_priority_orfs(orf_df, ref_atg_map, sqanti_atg_map, max_k=MAX_ORFS):
+    """
+    Select up to max_k ORFs per transcript with priority inclusion of CDS ORFs.
+
+    Priority order:
+      1. Reference CDS ORF (if available and found in orfik scan)
+      2. SQANTI/TD2 CDS ORF (if available, different from ref, and found)
+      3. Remaining slots filled by top Kozak-scored ORFs
+
+    Returns DataFrame with orf_rank assigned and selection_reason column.
+    """
+    print(f"\nSelecting up to {max_k} ORFs per transcript (priority CDS + Kozak fill) ...")
+    assert "orf_start" in orf_df.columns, "orf_start column required"
+
+    # Sort by Kozak within each transcript (for tie-breaking and filling)
+    orf_df = orf_df.sort_values(["isoform_id", "kozak_score"],
+                                ascending=[True, False]).copy()
+
+    # Pre-compute CDS matches per transcript (vectorized)
+    orf_df["_is_ref_match"] = (
+        orf_df["isoform_id"].map(ref_atg_map).fillna(-1) == orf_df["orf_start"])
+    orf_df["_is_sqanti_match"] = (
+        orf_df["isoform_id"].map(sqanti_atg_map).fillna(-1) == orf_df["orf_start"])
+
+    selected_rows = []
+    n_ref_included = 0
+    n_sqanti_included = 0
+    n_ref_available = 0
+    n_sqanti_available = 0
+    n_ref_not_found = 0
+    n_sqanti_not_found = 0
+
+    for tid, grp in orf_df.groupby("isoform_id", sort=False):
+        chosen_indices = []
+        reasons = []
+
+        # 1. Reference CDS ORF
+        has_ref_atg = tid in ref_atg_map
+        if has_ref_atg:
+            n_ref_available += 1
+            ref_matches = grp[grp["_is_ref_match"]]
+            if len(ref_matches) > 0:
+                # Take highest Kozak among matches (already sorted)
+                chosen_indices.append(ref_matches.index[0])
+                reasons.append("ref_cds")
+                n_ref_included += 1
+            else:
+                n_ref_not_found += 1
+
+        # 2. SQANTI CDS ORF (if different from ref)
+        has_sqanti_atg = tid in sqanti_atg_map
+        if has_sqanti_atg:
+            n_sqanti_available += 1
+            sqanti_matches = grp[grp["_is_sqanti_match"]]
+            if len(sqanti_matches) > 0:
+                # Take highest Kozak among matches
+                best_sqanti = sqanti_matches.index[0]
+                if best_sqanti not in chosen_indices:
+                    chosen_indices.append(best_sqanti)
+                    reasons.append("sqanti_cds")
+                    n_sqanti_included += 1
+                else:
+                    # Same ORF as ref CDS — already included
+                    n_sqanti_included += 1
+            else:
+                n_sqanti_not_found += 1
+
+        # 3. Fill remaining slots with top Kozak ORFs
+        remaining = max_k - len(chosen_indices)
+        if remaining > 0:
+            kozak_candidates = grp[~grp.index.isin(chosen_indices)]
+            fill = kozak_candidates.head(remaining)
+            chosen_indices.extend(fill.index.tolist())
+            reasons.extend(["kozak"] * len(fill))
+
+        # Assign ranks and collect
+        for rank, (idx, reason) in enumerate(zip(chosen_indices, reasons)):
+            row = grp.loc[idx].copy()
+            row["orf_rank"] = rank
+            row["selection_reason"] = reason
+            row["is_ref_cds"] = int(grp.loc[idx, "_is_ref_match"])
+            row["is_sqanti_cds"] = int(grp.loc[idx, "_is_sqanti_match"])
+            selected_rows.append(row)
+
+    selected = pd.DataFrame(selected_rows)
+    selected.drop(columns=["_is_ref_match", "_is_sqanti_match"], inplace=True)
+
+    n_tx = selected["isoform_id"].nunique()
+    sizes = selected.groupby("isoform_id").size()
+
+    print(f"  Kept {len(selected):,} ORFs across {n_tx:,} transcripts")
+    print(f"  ORFs per transcript: median={sizes.median():.0f}, mean={sizes.mean():.1f}")
+    print(f"\n  CDS inclusion diagnostics:")
+    print(f"    Ref CDS available: {n_ref_available:,}, included: {n_ref_included:,}, "
+          f"no matching ORF: {n_ref_not_found:,}")
+    print(f"    SQANTI CDS available: {n_sqanti_available:,}, included: {n_sqanti_included:,}, "
+          f"no matching ORF: {n_sqanti_not_found:,}")
+    n_neither = n_tx - len(set(
+        selected[selected["selection_reason"].isin(["ref_cds", "sqanti_cds"])]["isoform_id"]))
+    print(f"    Transcripts with no CDS ORF in top-{max_k}: {n_neither:,}")
+
     return selected
 
 
@@ -331,24 +436,18 @@ def build_dataset(results_dir, n_workers=8):
     diag.to_csv(diag_path, sep="\t", index=False)
     print(f"\n  -> Saved diagnostics to {diag_path}")
 
-    # Select top-K ORFs
-    orf_selected = select_top_orfs(orf_df, MAX_ORFS)
-    del orf_df
-
-    # CDS indicator features
+    # Load CDS ATG positions BEFORE ORF selection (needed for priority inclusion)
     print("\nLoading CDS ATG positions ...")
     ref_atg_map, sqanti_atg_map = load_cds_atg_positions(results_dir)
-    orf_selected["is_ref_cds"] = orf_selected.apply(
-        lambda r: int(r["orf_start"] == ref_atg_map.get(r["isoform_id"], -1)),
-        axis=1)
-    orf_selected["is_sqanti_cds"] = orf_selected.apply(
-        lambda r: int(r["orf_start"] == sqanti_atg_map.get(r["isoform_id"], -1)),
-        axis=1)
-    n_ref = orf_selected["is_ref_cds"].sum()
-    n_sqanti = orf_selected["is_sqanti_cds"].sum()
-    n_tx = orf_selected["isoform_id"].nunique()
-    print(f"  is_ref_cds=1: {n_ref:,} ORFs ({100*n_ref/n_tx:.1f}% of transcripts)")
-    print(f"  is_sqanti_cds=1: {n_sqanti:,} ORFs ({100*n_sqanti/n_tx:.1f}% of transcripts)")
+
+    # Select ORFs with priority CDS inclusion
+    orf_selected = select_priority_orfs(orf_df, ref_atg_map, sqanti_atg_map, MAX_ORFS)
+    del orf_df
+
+    # Export selected ORFs for downstream interpretation scripts
+    selected_orfs_path = results_dir / "selected_orfs.tsv"
+    orf_selected.to_csv(selected_orfs_path, sep="\t", index=False)
+    print(f"\n  -> Saved selected ORFs to {selected_orfs_path}")
 
     # Master transcript list
     tx_ids = cnn_data["isoform_id"].values
@@ -481,14 +580,16 @@ def build_dataset(results_dir, n_workers=8):
         # Pre-create window datasets
         for win_size in WINDOW_SIZES:
             grp = f.create_group(f"w{win_size}")
+            # Scale chunk size down for large windows to keep chunks < ~10 MB
+            chunk_tx = min(256, n_tx) if win_size <= 500 else min(32, n_tx)
             grp.create_dataset("atg_windows",
                                shape=(n_tx, MAX_ORFS, N_SEQ_CHANNELS, win_size),
                                dtype=np.float16, compression="lzf",
-                               chunks=(min(256, n_tx), MAX_ORFS, N_SEQ_CHANNELS, win_size))
+                               chunks=(chunk_tx, MAX_ORFS, N_SEQ_CHANNELS, win_size))
             grp.create_dataset("stop_windows",
                                shape=(n_tx, MAX_ORFS, N_SEQ_CHANNELS, win_size),
                                dtype=np.float16, compression="lzf",
-                               chunks=(min(256, n_tx), MAX_ORFS, N_SEQ_CHANNELS, win_size))
+                               chunks=(chunk_tx, MAX_ORFS, N_SEQ_CHANNELS, win_size))
 
         # Process in batches with multiprocessing
         batch_size = 1000

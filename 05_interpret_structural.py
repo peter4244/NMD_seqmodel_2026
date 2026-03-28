@@ -60,7 +60,7 @@ def compute_grad_x_input(model, dataloader, device, orf_feat_names, tx_feat_name
             np.concatenate(all_masks))
 
 
-def summarize_orf_features(orf_gxi, labels, masks, orf_feat_names, results_dir):
+def summarize_orf_features(orf_gxi, labels, masks, orf_feat_names, results_dir, tag=""):
     """Mean |grad × input| per ORF feature, stratified by NMD/non-NMD."""
     rows = []
     for label_name, label_val in [("all", None), ("NMD", 1), ("non-NMD", 0)]:
@@ -85,7 +85,8 @@ def summarize_orf_features(orf_gxi, labels, masks, orf_feat_names, results_dir):
             })
 
     df = pd.DataFrame(rows)
-    path = results_dir / "structural_importance_orf.tsv"
+    suffix = f"_{tag}" if tag else ""
+    path = results_dir / f"structural_importance_orf{suffix}.tsv"
     df.to_csv(path, sep="\t", index=False)
     print(f"  -> {path}")
 
@@ -97,7 +98,7 @@ def summarize_orf_features(orf_gxi, labels, masks, orf_feat_names, results_dir):
     return df
 
 
-def summarize_tx_features(tx_gxi, labels, tx_feat_names, results_dir):
+def summarize_tx_features(tx_gxi, labels, tx_feat_names, results_dir, tag=""):
     """Mean |grad × input| per TX feature, stratified by NMD/non-NMD."""
     rows = []
     for label_name, label_val in [("all", None), ("NMD", 1), ("non-NMD", 0)]:
@@ -120,7 +121,8 @@ def summarize_tx_features(tx_gxi, labels, tx_feat_names, results_dir):
             })
 
     df = pd.DataFrame(rows)
-    path = results_dir / "structural_importance_tx.tsv"
+    suffix = f"_{tag}" if tag else ""
+    path = results_dir / f"structural_importance_tx{suffix}.tsv"
     df.to_csv(path, sep="\t", index=False)
     print(f"  -> {path}")
 
@@ -133,7 +135,7 @@ def summarize_tx_features(tx_gxi, labels, tx_feat_names, results_dir):
 
 
 def summarize_by_rank_and_cds(orf_gxi, labels, masks, orf_feat_names,
-                               orf_features_raw, results_dir):
+                               orf_features_raw, results_dir, tag=""):
     """ORF feature importance stratified by orf_rank and is_ref_cds."""
     # is_ref_cds is feature index 7 (after normalization, >0 means ref CDS)
     ref_cds_idx = orf_feat_names.index("is_ref_cds")
@@ -182,7 +184,8 @@ def summarize_by_rank_and_cds(orf_gxi, labels, masks, orf_feat_names,
             })
 
     df = pd.DataFrame(rows)
-    path = results_dir / "structural_importance_by_rank.tsv"
+    suffix = f"_{tag}" if tag else ""
+    path = results_dir / f"structural_importance_by_rank{suffix}.tsv"
     df.to_csv(path, sep="\t", index=False)
     print(f"  -> {path}")
     return df
@@ -247,14 +250,14 @@ def main():
 
     # Summarize
     print("\n=== ORF feature importance ===")
-    summarize_orf_features(orf_gxi, labels, masks, orf_feat_names, results_dir)
+    summarize_orf_features(orf_gxi, labels, masks, orf_feat_names, results_dir, tag)
 
     print("\n=== TX feature importance ===")
-    summarize_tx_features(tx_gxi, labels, tx_feat_names, results_dir)
+    summarize_tx_features(tx_gxi, labels, tx_feat_names, results_dir, tag)
 
     print("\n=== Importance by ORF rank and CDS status (NMD only) ===")
     summarize_by_rank_and_cds(orf_gxi, labels, masks, orf_feat_names,
-                               orf_features_raw, results_dir)
+                               orf_features_raw, results_dir, tag)
 
     print("\n=== Structural importance analysis complete ===")
 
